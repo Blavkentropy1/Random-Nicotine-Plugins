@@ -1,0 +1,4 @@
+Version = "2026-12-15"
+Authors = ['Ryan']
+Name = "Better Wishlist"
+Description = "A smarter wishlist: searches new items more often, has rules per item (format, files, bitrate, words to skip), downloads clear matches by itself with backup sources, skips what you already have (Navidrome, shares, downloads folder) and adds a Wishlist+ tab."
