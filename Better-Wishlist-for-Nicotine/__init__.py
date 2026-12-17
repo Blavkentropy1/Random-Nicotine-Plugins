@@ -408,6 +408,105 @@ class Navidrome:
                    set(words_of("%s %s %s" % (artist, title, album))))
 
 
+# Settings window size #
+#
+# Nicotine+ shows every plugin's settings in one window, 600 x 425. BlavkEntropy1's plugins
+# open theirs bigger: each puts its size in PluginSettings.plugin_window_sizes and wraps the
+# method that fills the window in, and every wrapper sets the size the same way. So it doesn't
+# matter which plugin wraps which, or which is turned off first.
+
+NICOTINE_SETTINGS_SIZE = (600, 425)
+
+
+def settings_window_sizes(dialog_class):
+    sizes = dialog_class.__dict__.get("plugin_window_sizes")
+
+    if sizes is None:
+        sizes = {}
+        dialog_class.plugin_window_sizes = sizes
+
+    return sizes
+
+
+def size_settings_window(dialog):
+    """Size the settings window for the plugin it's opening, once it's filled in."""
+
+    sizes = getattr(type(dialog), "plugin_window_sizes", None) or {}
+    size = sizes.get(getattr(dialog, "plugin_id", None))
+    current = (getattr(dialog, "default_width", None), getattr(dialog, "default_height", None))
+
+    if size:
+        dialog.default_width, dialog.default_height = size
+        dialog.plugin_window_size = tuple(size)
+
+    elif current == getattr(dialog, "plugin_window_size", None):
+        # A plugin that chose no size: back to Nicotine+'s (a size Anti-Leecher set is left alone)
+        dialog.default_width, dialog.default_height = NICOTINE_SETTINGS_SIZE
+        dialog.plugin_window_size = None
+
+
+# Nicotine+'s "Download 100+ files?" window #
+#
+# Nicotine+ asks in its own window before downloading a folder of over 100 files, and waits
+# for a click there. BlavkEntropy1's plugins answer it themselves for the folders they start.
+# They share one wrapper around Nicotine+'s own handler: each plugin adds a check ("is this
+# folder mine?"), and the window is skipped for folders a plugin claims. The wrapper goes
+# when the last check is removed, whichever plugin was turned on first.
+
+LARGE_FOLDER_EVENT = "download-large-folder"
+
+
+def large_folder_wrapper(original, is_mine):
+    def wrapper(username, folder_path, *args, **kwargs):
+        for check in list(wrapper.large_folder_checks):
+            try:
+                if check(username, folder_path):
+                    return
+            except Exception:
+                pass
+
+        original(username, folder_path, *args, **kwargs)
+
+    wrapper.large_folder_checks = [is_mine]
+    wrapper.large_folder_original = original
+    return wrapper
+
+
+def claim_large_folders(callbacks, is_mine, handler):
+    """Skip Nicotine+'s window for folders is_mine(user, folder) claims; handler gets them."""
+
+    for index, function in enumerate(list(callbacks)):
+        checks = getattr(function, "large_folder_checks", None)
+
+        if checks is not None:
+            if is_mine not in checks:
+                checks.append(is_mine)
+            continue
+
+        if str(getattr(function, "__module__", "")).startswith("pynicotine"):
+            callbacks[index] = large_folder_wrapper(function, is_mine)
+
+    if handler not in callbacks:
+        callbacks.append(handler)
+
+
+def release_large_folders(callbacks, is_mine, handler):
+    for index, function in enumerate(list(callbacks)):
+        checks = getattr(function, "large_folder_checks", None)
+
+        if checks is None:
+            continue
+
+        while is_mine in checks:
+            checks.remove(is_mine)
+
+        if not checks:
+            callbacks[index] = function.large_folder_original
+
+    while handler in callbacks:
+        callbacks.remove(handler)
+
+
 class Plugin(BasePlugin):
 
     TICK_SECONDS = 5
@@ -426,7 +525,6 @@ class Plugin(BasePlugin):
     # The settings window: bigger than Nicotine+'s 600 × 425, which is too small for these settings
     SETTINGS_WIDTH = 900
     SETTINGS_HEIGHT = 900
-    NICOTINE_SETTINGS_SIZE = (600, 425)
 
     HAVE_REMOVE = "Remove it from the wishlist"
     HAVE_KEEP = "Keep it on the wishlist, but stop searching"
@@ -589,6 +687,7 @@ class Plugin(BasePlugin):
         self.seen_settings = None
         self.check_queue = []           # items to look for in your library, a few each tick
         self.size_hook = None           # (settings window class, its update_settings, ours, state)
+        self.started_folders = {}       # (user, folder) -> when it started downloading, for 1 hour
 
     # Start and stop #
 
@@ -596,6 +695,7 @@ class Plugin(BasePlugin):
         self.database = WishDatabase(self.get_database_path())
         self.navidrome = Navidrome(self.report_from_thread)
         events.connect("file-search-response", self.on_search_response)
+        self.hook_large_folders()
         self.watch_wishlist_searches()
         self.timer_id = events.schedule(delay=self.TICK_SECONDS, callback=self.tick, repeat=True)
         self.sync_items()
@@ -607,6 +707,8 @@ class Plugin(BasePlugin):
             events.disconnect("file-search-response", self.on_search_response)
         except ValueError:
             pass
+
+        self.unhook_large_folders()
 
         if self.timer_id is not None:
             events.cancel_scheduled(self.timer_id)
@@ -682,16 +784,13 @@ class Plugin(BasePlugin):
             if not state["active"]:
                 return
 
-            ours = (plugin.SETTINGS_WIDTH, plugin.SETTINGS_HEIGHT)
+            plugin.register_settings_size(dialog_class)
+            size_settings_window(dialog)
 
             if getattr(dialog, "plugin_id", None) == plugin.internal_name:
-                dialog.default_width, dialog.default_height = ours
                 plugin.hide_secrets(dialog)
 
-            elif (getattr(dialog, "default_width", None), getattr(dialog, "default_height", None)) == ours:
-                # Other plugins open at Nicotine+'s size (or their own)
-                dialog.default_width, dialog.default_height = plugin.NICOTINE_SETTINGS_SIZE
-
+        self.register_settings_size(dialog_class)
         dialog_class.update_settings = update_settings
         self.size_hook = (dialog_class, original, update_settings, state)
 
@@ -709,12 +808,17 @@ class Plugin(BasePlugin):
             except Exception:
                 pass
 
+    def register_settings_size(self, dialog_class):
+        if self.internal_name:
+            settings_window_sizes(dialog_class)[self.internal_name] = (self.SETTINGS_WIDTH, self.SETTINGS_HEIGHT)
+
     def remove_settings_size(self):
         if self.size_hook is None:
             return
 
         dialog_class, original, ours, state = self.size_hook
         state["active"] = False         # if another plugin wrapped ours, it now just passes through
+        settings_window_sizes(dialog_class).pop(self.internal_name, None)
 
         if dialog_class.__dict__.get("update_settings") is ours:
             dialog_class.update_settings = original
@@ -1107,6 +1211,8 @@ class Plugin(BasePlugin):
         if downloads is None:
             return False
 
+        # Remembered, so Nicotine+'s "Download 100+ files?" window doesn't wait for a click
+        self.started_folders[(source["user"], source["folder"])] = time.monotonic()
         downloads.enqueue_folder(source["user"], source["folder"])
         self.database.update(wish, state=DOWNLOADING, source=source, alternates=alternates, started=time.time(),
                              note=None)
@@ -1121,6 +1227,36 @@ class Plugin(BasePlugin):
 
         self.changed = True
         return True
+
+    # Nicotine+ asks "Download 106 files?" in its own window when a folder has more than 100
+    # files, and waits for a click there. Folders Better Wishlist starts download anyway: you
+    # chose to download them, or set the item to download by itself.
+
+    STARTED_FOLDER_SECONDS = 3600
+
+    def hook_large_folders(self):
+        all_callbacks = getattr(events, "_callbacks", None)
+
+        if all_callbacks is not None:
+            claim_large_folders(all_callbacks.setdefault(LARGE_FOLDER_EVENT, []),
+                                self.is_started_folder, self.on_large_folder)
+
+    def unhook_large_folders(self):
+        callbacks = getattr(events, "_callbacks", {}).get(LARGE_FOLDER_EVENT)
+
+        if callbacks is not None:
+            release_large_folders(callbacks, self.is_started_folder, self.on_large_folder)
+
+    def is_started_folder(self, username, folder_path):
+        return (username, folder_path) in self.started_folders
+
+    def on_large_folder(self, username, folder_path, num_files, download_callback, callback_args):
+        if self.started_folders.pop((username, folder_path), None) is None:
+            return
+
+        self.log("Better Wishlist: %s from %s has %d files, downloading them all.",
+                 (folder_path, username, num_files))
+        download_callback(*callback_args)
 
     def download_best(self, wish):
         """Download the best find of an item now (from the tab)."""
@@ -1766,6 +1902,11 @@ class Plugin(BasePlugin):
         self.check_queued()
         self.place_next()
         now = time.monotonic()
+
+        for key, started in list(self.started_folders.items()):
+            if now - started > self.STARTED_FOLDER_SECONDS:
+                # Nicotine+ never got the folder's contents (or it was small)
+                del self.started_folders[key]
 
         for token, collecting in list(self.searching.items()):
             if now >= collecting["until"]:

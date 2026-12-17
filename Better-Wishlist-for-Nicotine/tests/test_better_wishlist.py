@@ -189,6 +189,7 @@ class Plugins(unittest.TestCase):
 
         # Put the search class back as it was for the next test
         self.addCleanup(plugin.unwatch_wishlist_searches)
+        self.addCleanup(plugin.unhook_large_folders)
         return plugin
 
     def item(self, plugin, wish="artist album"):
@@ -616,6 +617,106 @@ class DownloadTest(Plugins):
         # Those two aren't used again
         self.search_and_collect(plugin, [("first", "Artist\\Album", FLAC_ALBUM)])
         self.assertEqual(len(downloads.enqueued), 2)
+
+
+class LargeFolderTest(Plugins):
+    """Nicotine+'s own "Download 106 files?" window, for folders Better Wishlist starts."""
+
+    def setUp(self):
+        super().setUp()
+        self.shown = []
+        self.downloaded = []
+
+        def window(*args):
+            self.shown.append(args[:3])
+
+        window.__module__ = "pynicotine.gtkgui.downloads"      # Nicotine+'s own
+        self.window = window
+        self.old_events = bw.events
+        bw.events = types.SimpleNamespace(**vars(self.old_events))
+        bw.events._callbacks = {"download-large-folder": [window]}
+        self.addCleanup(setattr, bw, "events", self.old_events)
+
+    def nicotine_asks(self, user, folder, files):
+        for callback in list(bw.events._callbacks["download-large-folder"]):
+            callback(user, folder, files, lambda *args: self.downloaded.append(args), ("msg", False))
+
+    def test_started_folders_download_without_the_window(self):
+        plugin = self.make()
+        self.search_and_collect(plugin, [("first", "Artist\\Album", FLAC_ALBUM, True, 2000)])
+        self.assertEqual(plugin.core.downloads.enqueued, [("first", "Artist\\Album")])
+
+        self.nicotine_asks("first", "Artist\\Album", 140)
+        self.assertEqual(self.downloaded, [("msg", False)])
+        self.assertEqual(self.shown, [])
+        self.assertIn("Better Wishlist: Artist\\Album from first has 140 files, downloading them all.", plugin.logs)
+
+    def test_other_folders_still_get_the_window(self):
+        self.make()
+        self.nicotine_asks("bob", "Share\\Other", 300)
+        self.assertEqual(self.shown, [("bob", "Share\\Other", 300)])
+        self.assertEqual(self.downloaded, [])
+
+    def test_turning_off_puts_the_window_back(self):
+        plugin = self.make()
+        plugin.hook_large_folders()             # twice does nothing
+        self.assertEqual(len(bw.events._callbacks["download-large-folder"]), 2)
+        plugin.disable()
+        self.assertEqual(bw.events._callbacks["download-large-folder"], [self.window])
+
+    def test_forgotten_after_an_hour(self):
+        plugin = self.make()
+        self.search_and_collect(plugin, [("first", "Artist\\Album", FLAC_ALBUM, True, 2000)])
+        for key in plugin.started_folders:
+            plugin.started_folders[key] -= 3601
+        plugin.tick()
+        self.assertEqual(plugin.started_folders, {})
+
+    @unittest.skipUnless(os.path.exists(os.path.join(os.path.dirname(PLUGIN_FILE), os.pardir,
+                                                     "Telegram-Notify-for-Nicotine", "__init__.py")),
+                         "Telegram Notify isn't next to this plugin")
+    def test_with_telegram_notify_in_either_order(self):
+        path = os.path.join(os.path.dirname(PLUGIN_FILE), os.pardir, "Telegram-Notify-for-Nicotine", "__init__.py")
+        spec = importlib.util.spec_from_file_location("telegram_notify_for_test", path)
+        tn = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tn)
+        tn.events = bw.events                   # the same Nicotine+ events
+
+        for order in ("bw first", "tn first"):
+            self.shown.clear()
+            self.downloaded.clear()
+            notify = tn.Plugin.__new__(tn.Plugin)
+            tn.Plugin.__init__(notify)
+            notify.settings["confirm_files"] = 0
+            notify.telegram_folders[("tg", "Share\\Tg")] = {
+                "offer_id": "x", "chat_id": "42", "topic": None, "confirmed": True, "time": 0}
+
+            if order == "tn first":
+                notify.hook_large_folders()
+
+            wishlist = self.make()
+            wishlist.started_folders[("bw", "Share\\Bw")] = 0
+
+            if order == "bw first":
+                notify.hook_large_folders()
+
+            callbacks = bw.events._callbacks["download-large-folder"]
+            self.assertEqual(len(callbacks), 3, "one shared wrapper and each plugin's handler")
+
+            self.nicotine_asks("tg", "Share\\Tg", 150)
+            self.nicotine_asks("bw", "Share\\Bw", 150)
+            self.nicotine_asks("you", "Share\\Yours", 150)
+            self.assertEqual(len(self.downloaded), 2, "each plugin downloads its own")
+            self.assertEqual(self.shown, [("you", "Share\\Yours", 150)])
+
+            # Turning one off keeps the other working; both off puts Nicotine+'s window back
+            first, second = (wishlist.unhook_large_folders, notify.unhook_large_folders) if order == "bw first" \
+                else (notify.unhook_large_folders, wishlist.unhook_large_folders)
+            first()
+            self.assertEqual(len(callbacks), 2)
+            self.assertNotEqual(callbacks[0], self.window)
+            second()
+            self.assertEqual(callbacks, [self.window])
 
 
 class AlreadyHaveTest(Plugins):
@@ -1056,6 +1157,7 @@ class SettingsSizeTest(Plugins):
         wrapped = self.Dialog.update_settings
         self.plugin.disable()
         self.assertIsNot(self.Dialog.update_settings, wrapped)
+        self.assertNotIn("better-wishlist-for-nicotine", self.Dialog.plugin_window_sizes)
 
         dialog = self.Dialog()
         dialog.update_settings("better-wishlist-for-nicotine", {})

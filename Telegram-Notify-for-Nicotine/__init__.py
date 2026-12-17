@@ -72,12 +72,45 @@ class TelegramApi:
     API_URL = "https://api.telegram.org/bot%s/%s"
 
     def call(self, token, method, params, timeout=20):
-        request = urllib.request.Request(
-            self.API_URL % (token, method), data=json.dumps(params).encode("utf-8"),
-            headers={"Content-Type": "application/json"})
+        if "_photo" in params:
+            data, content_type = self.form(params)
+            timeout = max(timeout, 120)
+        else:
+            data, content_type = json.dumps(params).encode("utf-8"), "application/json"
+
+        request = urllib.request.Request(self.API_URL % (token, method), data=data,
+                                         headers={"Content-Type": content_type})
 
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8")).get("result")
+
+
+    @staticmethod
+    def form(params):
+        """params as multipart/form-data, with the picture at params["_photo"] uploaded as
+        "photo" (Telegram can't fetch it from here)."""
+
+        boundary = "----TelegramNotify" + secrets.token_hex(12)
+        parts = []
+
+        for name, value in params.items():
+            if name == "_photo":
+                continue
+
+            if not isinstance(value, str):
+                value = json.dumps(value)
+
+            parts.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (
+                boundary, name, value)).encode("utf-8"))
+
+        with open(params["_photo"], "rb") as handle:
+            picture = handle.read()
+
+        name = os.path.basename(params["_photo"]).replace('"', "")
+        parts.append(('--%s\r\nContent-Disposition: form-data; name="photo"; filename="%s"\r\n'
+                      'Content-Type: image/png\r\n\r\n' % (boundary, name)).encode("utf-8") + picture + b"\r\n")
+        parts.append(("--%s--\r\n" % boundary).encode("utf-8"))
+        return b"".join(parts), "multipart/form-data; boundary=" + boundary
 
 
 class TelegramSender(TelegramApi):
@@ -119,9 +152,10 @@ class TelegramSender(TelegramApi):
 
             except Exception as error:
                 self.report("Telegram: couldn't %s (%s)." % (
-                    "send a message" if method == "sendMessage" else "do " + method, describe_error(error)))
+                    {"sendMessage": "send a message", "sendPhoto": "send a picture"}.get(method, "do " + method),
+                    describe_error(error)))
 
-            if method == "sendMessage":
+            if method in ("sendMessage", "sendPhoto"):
                 time.sleep(self.GAP)
 
     def call_with_retries(self, token, method, params):
@@ -285,6 +319,9 @@ class NotifyDatabase:
         CREATE INDEX IF NOT EXISTS offers_message ON offers (chat_id, message_id);
         CREATE TABLE IF NOT EXISTS retries (
             id TEXT PRIMARY KEY, user TEXT NOT NULL, paths TEXT NOT NULL, time REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS offer_files (
+            offer_id TEXT NOT NULL, number INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
+            attrs TEXT NOT NULL, downloaded_at REAL, PRIMARY KEY (offer_id, number));
         CREATE TABLE IF NOT EXISTS held (
             id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, params TEXT NOT NULL,
             offer_ids TEXT NOT NULL, time REAL NOT NULL);
@@ -346,13 +383,51 @@ class NotifyDatabase:
     def mark_downloaded(self, offer_id, now):
         self.connection.execute("UPDATE offers SET downloaded_at = ? WHERE id = ?", (now, offer_id))
 
-    def get_recent_offers(self, limit):
+    def get_message_offers(self, chat_id, message_id):
         return self.connection.execute(
-            "SELECT * FROM offers ORDER BY time DESC, message_id DESC, number LIMIT ?", (limit,)).fetchall()
+            "SELECT * FROM offers WHERE chat_id = ? AND message_id = ? ORDER BY number",
+            (str(chat_id), message_id)).fetchall()
+
+    def get_recent_offers(self, limit, shown):
+        """The newest finds, from the ones each message showed first (not those behind Next)."""
+
+        return self.connection.execute(
+            "SELECT * FROM offers WHERE number <= ? ORDER BY time DESC, message_id DESC, number LIMIT ?",
+            (shown, limit)).fetchall()
 
     def delete_old_offers(self, before):
         self.connection.execute("DELETE FROM retries WHERE time < ?", (before,))
-        return self.connection.execute("DELETE FROM offers WHERE time < ?", (before,)).rowcount
+        deleted = self.connection.execute("DELETE FROM offers WHERE time < ?", (before,)).rowcount
+        self.connection.execute("DELETE FROM offer_files WHERE offer_id NOT IN (SELECT id FROM offers)")
+        return deleted
+
+    def add_offer_files(self, offer_id, files):
+        """files: [(name, size, attributes)], numbered from 1."""
+
+        self.connection.executemany(
+            "INSERT OR REPLACE INTO offer_files (offer_id, number, name, size, attrs) VALUES (?, ?, ?, ?, ?)",
+            [(offer_id, number, name, int(size or 0), json.dumps({str(key): value for key, value in (attrs or {}).items()}))
+             for number, (name, size, attrs) in enumerate(files, start=1)])
+
+    def get_offer_files(self, offer_id):
+        return self.connection.execute(
+            "SELECT * FROM offer_files WHERE offer_id = ? ORDER BY number", (offer_id,)).fetchall()
+
+    def listed_offers(self, offer_ids):
+        """Which of these finds have a file list (the 📂 button)."""
+
+        offer_ids = list(offer_ids)
+
+        if not offer_ids:
+            return set()
+
+        return {row[0] for row in self.connection.execute(
+            "SELECT DISTINCT offer_id FROM offer_files WHERE offer_id IN (%s)" % ",".join("?" * len(offer_ids)),
+            offer_ids)}
+
+    def mark_file_downloaded(self, offer_id, number, now):
+        self.connection.execute("UPDATE offer_files SET downloaded_at = ? WHERE offer_id = ? AND number = ?",
+                                (now, offer_id, number))
 
     def add_retry(self, user, paths, now):
         retry_id = secrets.token_hex(6)
@@ -376,6 +451,105 @@ class NotifyDatabase:
         return self.connection.execute("SELECT COUNT(*) FROM held").fetchone()[0]
 
 
+# Settings window size #
+#
+# Nicotine+ shows every plugin's settings in one window, 600 x 425. BlavkEntropy1's plugins
+# open theirs bigger: each puts its size in PluginSettings.plugin_window_sizes and wraps the
+# method that fills the window in, and every wrapper sets the size the same way. So it doesn't
+# matter which plugin wraps which, or which is turned off first.
+
+NICOTINE_SETTINGS_SIZE = (600, 425)
+
+
+def settings_window_sizes(dialog_class):
+    sizes = dialog_class.__dict__.get("plugin_window_sizes")
+
+    if sizes is None:
+        sizes = {}
+        dialog_class.plugin_window_sizes = sizes
+
+    return sizes
+
+
+def size_settings_window(dialog):
+    """Size the settings window for the plugin it's opening, once it's filled in."""
+
+    sizes = getattr(type(dialog), "plugin_window_sizes", None) or {}
+    size = sizes.get(getattr(dialog, "plugin_id", None))
+    current = (getattr(dialog, "default_width", None), getattr(dialog, "default_height", None))
+
+    if size:
+        dialog.default_width, dialog.default_height = size
+        dialog.plugin_window_size = tuple(size)
+
+    elif current == getattr(dialog, "plugin_window_size", None):
+        # A plugin that chose no size: back to Nicotine+'s (a size Anti-Leecher set is left alone)
+        dialog.default_width, dialog.default_height = NICOTINE_SETTINGS_SIZE
+        dialog.plugin_window_size = None
+
+
+# Nicotine+'s "Download 100+ files?" window #
+#
+# Nicotine+ asks in its own window before downloading a folder of over 100 files, and waits
+# for a click there. BlavkEntropy1's plugins answer it themselves for the folders they start.
+# They share one wrapper around Nicotine+'s own handler: each plugin adds a check ("is this
+# folder mine?"), and the window is skipped for folders a plugin claims. The wrapper goes
+# when the last check is removed, whichever plugin was turned on first.
+
+LARGE_FOLDER_EVENT = "download-large-folder"
+
+
+def large_folder_wrapper(original, is_mine):
+    def wrapper(username, folder_path, *args, **kwargs):
+        for check in list(wrapper.large_folder_checks):
+            try:
+                if check(username, folder_path):
+                    return
+            except Exception:
+                pass
+
+        original(username, folder_path, *args, **kwargs)
+
+    wrapper.large_folder_checks = [is_mine]
+    wrapper.large_folder_original = original
+    return wrapper
+
+
+def claim_large_folders(callbacks, is_mine, handler):
+    """Skip Nicotine+'s window for folders is_mine(user, folder) claims; handler gets them."""
+
+    for index, function in enumerate(list(callbacks)):
+        checks = getattr(function, "large_folder_checks", None)
+
+        if checks is not None:
+            if is_mine not in checks:
+                checks.append(is_mine)
+            continue
+
+        if str(getattr(function, "__module__", "")).startswith("pynicotine"):
+            callbacks[index] = large_folder_wrapper(function, is_mine)
+
+    if handler not in callbacks:
+        callbacks.append(handler)
+
+
+def release_large_folders(callbacks, is_mine, handler):
+    for index, function in enumerate(list(callbacks)):
+        checks = getattr(function, "large_folder_checks", None)
+
+        if checks is None:
+            continue
+
+        while is_mine in checks:
+            checks.remove(is_mine)
+
+        if not checks:
+            callbacks[index] = function.large_folder_original
+
+    while handler in callbacks:
+        callbacks.remove(handler)
+
+
 class Plugin(BasePlugin):
 
     # How long to wait for more results after a wishlist search answers
@@ -388,6 +562,10 @@ class Plugin(BasePlugin):
     MAX_SEEN_PER_WISH = 1000
     # Download buttons work for this long
     OFFER_DAYS = 14
+
+    # Files kept for each find's 📂 list, and shown on each page of it
+    MAX_LISTED_FILES = 500
+    FILES_PAGE = 10
 
     LOSSLESS = {"flac", "wav", "ape", "wv", "aiff", "aif", "alac", "dsf", "dff"}
     AUDIO = LOSSLESS | {"mp3", "m4a", "aac", "ogg", "opus", "wma", "mpc"}
@@ -418,10 +596,11 @@ class Plugin(BasePlugin):
     BOT_COMMANDS = EVERYDAY_COMMANDS + SETUP_COMMAND_LIST
     WISHLIST_PAGE = 8
     # Bigger than Nicotine+'s 600 × 425, which is too small for these settings
-    SETTINGS_WIDTH = 760
-    SETTINGS_HEIGHT = 800
-    NICOTINE_SETTINGS_SIZE = (600, 425)
+    SETTINGS_WIDTH = 900
+    SETTINGS_HEIGHT = 900
     MAX_LISTED = 12
+    # Results kept for each search or wishlist message, for its Next button
+    MAX_RESULTS = 30
     RECENT_FINDS = 5
     # Searches from Telegram: wait this long for results, and at least this long between them
     SEARCH_COLLECT_SECONDS = 45
@@ -445,6 +624,8 @@ class Plugin(BasePlugin):
             "wishlist_matches": 3,
             "use_search_filters": True,
             "remote_downloads": True,
+            "confirm_files": 50,
+            "file_buttons": True,
             "ask_remove_wish": True,
             "remote_connect": True,
             "connection_alert_minutes": 5,
@@ -491,7 +672,8 @@ class Plugin(BasePlugin):
                 "type": "bool"
             },
             "wishlist_matches": {
-                "description": "Best wishlist matches to list in each message:",
+                "description": "Results to show in each search and wishlist message (Next ▶ shows the "
+                               "next ones):",
                 "type": "int", "minimum": 1, "maximum": 8
             },
             "use_search_filters": {
@@ -502,6 +684,16 @@ class Plugin(BasePlugin):
             "remote_downloads": {
                 "description": "Download buttons under wishlist finds (or reply with a number) to download "
                                "them from Telegram. Only your chat can use them.",
+                "type": "bool"
+            },
+            "confirm_files": {
+                "description": "Ask \"Download all … files?\" first when a find has this many files or more, "
+                               "so one tap can't start a whole discography by mistake (0 = never ask):",
+                "type": "int", "minimum": 0, "maximum": 100000
+            },
+            "file_buttons": {
+                "description": "For finds that aren't music (e.g. books or PDFs), add 📂 buttons that show the "
+                               "files in each folder, to download single files instead of the whole folder",
                 "type": "bool"
             },
             "ask_remove_wish": {
@@ -551,6 +743,7 @@ class Plugin(BasePlugin):
         self.disconnected_at = None # when Soulseek dropped (not by you)
         self.disconnect_alerted = False
         self.online_asked = None    # (chat, topic, when) of an /online still waiting to connect
+        self.telegram_folders = {}  # (user, folder) -> a folder download started from Telegram
 
     # Start and stop #
 
@@ -563,6 +756,7 @@ class Plugin(BasePlugin):
 
         events.connect("abort-download", self.on_download_aborted)
         events.connect("file-search-response", self.on_search_response)
+        self.hook_large_folders()
         self.timer_id = events.schedule(delay=self.FOLDER_CHECK_SECONDS, callback=self.tick, repeat=True)
         self.install_settings_button()
 
@@ -580,6 +774,8 @@ class Plugin(BasePlugin):
                 events.disconnect(event_name, callback)
             except ValueError:
                 pass
+
+        self.unhook_large_folders()
 
         if self.timer_id is not None:
             events.cancel_scheduled(self.timer_id)
@@ -645,6 +841,32 @@ class Plugin(BasePlugin):
         self.send_message(params, offer_ids)
         return True
 
+    def send_photo(self, path, caption="", kind="downloads", buttons=None, can_wait=True):
+        """Send a picture (a PNG or JPEG file) with a caption to your chat (and topic), for
+        other plugins. During quiet hours it waits for the morning, like notify(). Keep the
+        file until then."""
+
+        token, chat_id = self.token(), self.chat_id()
+
+        if not token or not chat_id or self.sender is None or not os.path.isfile(path):
+            return False
+
+        params = {"chat_id": chat_id, "caption": caption[:1024], "_photo": path}
+        topic = self.topic(kind)
+
+        if topic:
+            params["message_thread_id"] = topic
+
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
+
+        if can_wait and self.is_quiet() and self.database is not None:
+            self.database.hold(kind, params, None, time.time())
+            return True
+
+        self.sender.send(token, "sendPhoto", params)
+        return True
+
     def send_message(self, params, offer_ids=None):
         callback = None
 
@@ -693,7 +915,7 @@ class Plugin(BasePlugin):
         counts = Counter()
 
         for _kind, params, _offer_ids in held:
-            text = params.get("text", "")
+            text = params.get("text", params.get("caption", ""))
             counts["wishlist find" if text.startswith("🔎") else
                    "connection alert" if text.startswith(("🔴", "🟢")) else "download message"] += 1
 
@@ -703,7 +925,12 @@ class Plugin(BasePlugin):
 
         for _kind, params, offer_ids in held:
             params["disable_notification"] = True
-            self.send_message(params, offer_ids)
+
+            if "_photo" in params:
+                if os.path.isfile(params["_photo"]):
+                    self.sender.send(self.token(), "sendPhoto", params)
+            else:
+                self.send_message(params, offer_ids)
 
     def reply(self, chat_id, topic, text, reply_to=None):
         if self.sender is None:
@@ -794,8 +1021,12 @@ class Plugin(BasePlugin):
 
             if offer is None:
                 self.reply(chat_id, topic, "There's no result %s in that message." % text, message.get("message_id"))
-            else:
-                self.reply(chat_id, topic, self.download_offer(offer, chat_id, topic), message.get("message_id"))
+                return
+
+            answer = self.download_offer(offer, chat_id, topic)
+
+            if answer:
+                self.reply(chat_id, topic, answer, message.get("message_id"))
 
     STATUS_COMMANDS = {"/status": "status_text", "/downloads": "downloads_text", "/uploads": "uploads_text",
                        "/stats": "stats_text", "/statistics": "stats_text",
@@ -819,6 +1050,10 @@ class Plugin(BasePlugin):
                   "/wishlist add <item> - add it and search for it now",
                   "/wishlist remove - pick an item to remove (asks first)",
                   "/wishlist remove <words> - find items to remove",
+                  "", "🔎 Search filters",
+                  "/search bible __pdf - only PDF files, instead of your default filter",
+                  "/search bible __pdf __epub - PDF or EPUB",
+                  "/search bible __all - no filters",
                   "", "🔧 Setup"]
         lines += ["/%s - %s" % item for item in self.SETUP_COMMAND_LIST]
         lines.append("/help - this list")
@@ -858,6 +1093,12 @@ class Plugin(BasePlugin):
         """Search Soulseek like the search box in Nicotine+, and send the best results
         back to this chat with download buttons."""
 
+        file_types = []
+
+        if wish is None:
+            # /search bible __pdf: words starting with __ choose the file types
+            term, file_types = self.split_file_types(term)
+
         term = " ".join(term.split())
 
         if not term:
@@ -877,11 +1118,83 @@ class Plugin(BasePlugin):
 
         self.last_remote_search = time.monotonic()
         search.do_search(term, "global", switch_page=False)
+        self.set_search_tab_file_types(search.token, file_types)
         self.remote_searches[search.token] = {
             "term": term, "wish": wish, "chat_id": chat_id, "topic": topic, "found": {},
-            "send_at": time.monotonic() + self.SEARCH_COLLECT_SECONDS}
+            "file_types": file_types, "send_at": time.monotonic() + self.SEARCH_COLLECT_SECONDS}
         self.log("Telegram Notify: searching for \"%s\" (asked from Telegram).", term)
-        return "🔎 Searching for \"%s\". Results in about %d seconds." % (term, self.SEARCH_COLLECT_SECONDS)
+        return "🔎 Searching for \"%s\"%s. Results in about %d seconds." % (
+            term, self.describe_file_types(file_types), self.SEARCH_COLLECT_SECONDS)
+
+    NO_FILTER_WORDS = ("all", "any")
+
+    def split_file_types(self, term):
+        """("bible __pdf") -> ("bible", ["pdf"]). __pdf __epub (or __pdf|epub) = either,
+        __!mp3 = anything but MP3, __all = no filters at all."""
+
+        words, file_types = [], []
+
+        for word in term.split():
+            if word.startswith("__") and len(word) > 2:
+                file_types += [part for part in self.SPLIT_TEXT.split(word[2:].lower()) if part]
+            else:
+                words.append(word)
+
+        return " ".join(words), file_types
+
+    def describe_file_types(self, file_types):
+        if not file_types:
+            return ""
+
+        if any(part in self.NO_FILTER_WORDS for part in file_types):
+            return " (no filters)"
+
+        return " (%s only)" % ", ".join(file_types)
+
+    def set_search_tab_file_types(self, token, file_types):
+        """The search's tab in Nicotine+ starts with your default filters: with __pdf, show
+        the same file types there as in Telegram (and no bitrate filter, as in Telegram)."""
+
+        if not file_types:
+            return
+
+        try:
+            searches = next((owner for owner in (getattr(callback, "__self__", None)
+                                                 for callback in getattr(events, "_callbacks", {}).get("add-search", []))
+                             if type(owner).__name__ == "Searches" and hasattr(owner, "pages")), None)
+            page = searches.pages.get(token) if searches is not None else None
+
+            if page is None:
+                return
+
+            if any(part in self.NO_FILTER_WORDS for part in file_types):
+                page.set_filters(page.FILTERS_EMPTY)
+                return
+
+            page.populating_filters = True
+            page.filter_file_type_combobox.set_text(" ".join(file_types))
+            page.filter_bitrate_combobox.set_text("")
+            page.populating_filters = False
+            page.on_refilter()
+
+        except Exception as error:
+            # Only the tab in Nicotine+: Telegram's results are filtered anyway
+            self.log("Telegram Notify: couldn't set the search tab's filters: %s", error)
+
+    def remote_search_filters(self, file_types):
+        """Filters for a /search: your default ones, or with __pdf that file type instead of
+        your default type (bitrate goes too, as other files have none)."""
+
+        if not file_types:
+            return self.get_search_filters()
+
+        if any(part in self.NO_FILTER_WORDS for part in file_types):
+            return None
+
+        filters = dict(self.get_search_filters() or {})
+        filters.pop("bitrate", None)
+        filters["type"] = file_types
+        return filters
 
     def change_wishlist(self, args, chat_id, topic):
         action, _sep, item = args.partition(" ")
@@ -1166,7 +1479,8 @@ class Plugin(BasePlugin):
     def wishlist_text(self):
         wishes = self.current_wishes()
         lines = ["🔎 Wishlist: %s" % self.plural(len(wishes), "item") if wishes is not None else "🔎 Wishlist"]
-        offers = self.database.get_recent_offers(self.RECENT_FINDS) if self.database is not None else []
+        offers = self.database.get_recent_offers(self.RECENT_FINDS, self.page_size()) \
+            if self.database is not None else []
 
         if not offers:
             lines.append("No finds in the last %d days." % self.OFFER_DAYS)
@@ -1222,9 +1536,11 @@ class Plugin(BasePlugin):
         topic = message.get("message_thread_id") if message.get("is_topic_message") else None
         kind, _sep, value = data.partition(":")
 
-        if chat_id != self.chat_id() or kind not in ("dl", "test", "retry", "unwish", "keepwish",
-                                                      "wlp", "wlr", "wly", "wln", "bw", "dc"):
+        if chat_id != self.chat_id() or kind not in ("dl", "dly", "dln", "of", "ofp", "ofd", "test", "retry", "unwish", "keepwish",
+                                                      "wlp", "wlr", "wly", "wln", "bw", "dc", "rp"):
             text = "This button isn't for this chat."
+        elif kind == "rp":
+            text = self.turn_results_page(value, message)
         elif kind in self.FORWARDED_BUTTONS:
             text = self.forward_button(value, message, *self.FORWARDED_BUTTONS[kind])
         elif kind in ("wlp", "wlr", "wly", "wln"):
@@ -1233,6 +1549,10 @@ class Plugin(BasePlugin):
             text = self.retry_downloads(value)
         elif kind in ("unwish", "keepwish"):
             text = self.answer_remove_wish(kind, value, chat_id, message.get("message_id"))
+        elif kind in ("of", "ofp", "ofd"):
+            text = self.handle_files_button(kind, value, chat_id, topic, message.get("message_id"))
+        elif kind in ("dly", "dln"):
+            text = self.answer_big_download(kind, value, chat_id, topic, message.get("message_id"))
         elif data == "test":
             text = "✅ Nicotine+ can read this chat."
             topic = message.get("message_thread_id") if message.get("is_topic_message") else None
@@ -1275,13 +1595,28 @@ class Plugin(BasePlugin):
             self.log("Telegram Notify: %s couldn't answer: %s", (name, error))
             return "Something went wrong, check the Nicotine+ log."
 
+        # An answer can come with new buttons: (text, rows). Without, the buttons go away.
+        rows = None
+
+        if isinstance(answer, (tuple, list)):
+            answer, rows = answer
+
         message_id = message.get("message_id")
 
         if self.sender is not None and message_id:
-            text = "%s\n\n%s" % (message.get("text") or "", answer)
-            self.sender.send(self.token(), "editMessageText", {
-                "chat_id": str((message.get("chat") or {}).get("id", "")), "message_id": message_id,
-                "text": text[:4000]})
+            params = {"chat_id": str((message.get("chat") or {}).get("id", "")), "message_id": message_id}
+
+            if rows:
+                params["reply_markup"] = {"inline_keyboard": rows}
+
+            if "photo" in message or "caption" in message:
+                # A picture: its caption gets the answer (the first line of the caption stays)
+                caption = (message.get("caption") or "").split("\n\n")[0]
+                params["caption"] = ("%s\n\n%s" % (caption, answer))[:1024]
+                self.sender.send(self.token(), "editMessageCaption", params)
+            else:
+                params["text"] = ("%s\n\n%s" % (message.get("text") or "", answer))[:4000]
+                self.sender.send(self.token(), "editMessageText", params)
 
         return answer
 
@@ -1327,7 +1662,162 @@ class Plugin(BasePlugin):
 
         self.send_message(params)
 
-    def download_offer(self, offer, chat_id=None, topic=None):
+    # 📂 Files in a find (not music) #
+
+    def handle_files_button(self, kind, value, chat_id, topic, message_id):
+        """of:<find>:<page> sends a find's file list, ofp turns its page,
+        ofd:<find>:<file>:<page> downloads one file."""
+
+        parts = value.split(":")
+        offer = self.database.get_offer(parts[0])
+        files = self.database.get_offer_files(parts[0]) if offer is not None else []
+
+        if not files:
+            return "That find is too old. Search for it again in Nicotine+."
+
+        try:
+            page = int(parts[-1])
+        except ValueError:
+            page = 0
+
+        answer = None
+
+        if kind == "ofd":
+            try:
+                number = int(parts[1])
+            except (IndexError, ValueError):
+                number = 0
+
+            answer = self.download_offer_file(offer, next((file for file in files if file["number"] == number), None))
+            files = self.database.get_offer_files(offer["id"])
+
+        text, rows = self.files_page(offer, files, page)
+        params = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True,
+                  "reply_markup": {"inline_keyboard": rows}}
+
+        if self.sender is not None:
+            if kind == "of":
+                if topic:
+                    params["message_thread_id"] = topic
+
+                self.sender.send(self.token(), "sendMessage", params)
+            elif message_id:
+                params["message_id"] = message_id
+                self.sender.send(self.token(), "editMessageText", params)
+
+        return answer
+
+    def files_page(self, offer, files, page):
+        size = self.FILES_PAGE
+        pages = (len(files) - 1) // size + 1
+        page = max(0, min(page, pages - 1))
+        shown = files[page * size:(page + 1) * size]
+        folder_name = offer["folder"].rpartition("\\")[2] or offer["folder"]
+        lines = ["📂 %s: %s" % (offer["user"], folder_name), offer["details"]]
+
+        if pages > 1:
+            lines.append("Files %d to %d of %d:" % (shown[0]["number"], shown[-1]["number"], len(files)))
+
+        for file in shown:
+            name = file["name"] if len(file["name"]) <= 90 else file["name"][:87] + "…"
+            done = " · ⬇️" if file["downloaded_at"] else ""
+            lines.append("%d. %s · %s%s" % (file["number"], name, self.format_size(file["size"]), done))
+
+        lines.append("Tap a number to download that file.")
+        buttons = [{"text": "⬇️ %d" % file["number"],
+                    "callback_data": "ofd:%s:%d:%d" % (offer["id"], file["number"], page)} for file in shown]
+        rows = [buttons[index:index + 5] for index in range(0, len(buttons), 5)]
+        navigation = []
+
+        if page > 0:
+            navigation.append({"text": "◀ Previous", "callback_data": "ofp:%s:%d" % (offer["id"], page - 1)})
+
+        if page < pages - 1:
+            navigation.append({"text": "Next ▶", "callback_data": "ofp:%s:%d" % (offer["id"], page + 1)})
+
+        if navigation:
+            rows.append(navigation)
+
+        if not offer["downloaded_at"]:
+            rows.append([{"text": "⬇️ All (the whole folder)", "callback_data": "dl:" + offer["id"]}])
+
+        return "\n".join(lines), rows
+
+    def download_offer_file(self, offer, file):
+        if not self.settings["remote_downloads"]:
+            return "Downloading from Telegram is turned off in the plugin's settings."
+
+        if file is None:
+            return "That file isn't in this find."
+
+        if file["downloaded_at"] or offer["downloaded_at"]:
+            return "Already downloading %s from %s." % (file["name"], offer["user"])
+
+        downloads = getattr(self.core, "downloads", None)
+
+        if downloads is None:
+            return "Nicotine+ isn't ready yet, try again in a moment."
+
+        try:
+            attrs = {int(key): value for key, value in json.loads(file["attrs"] or "{}").items()}
+        except (ValueError, AttributeError):
+            attrs = {}
+
+        # Like Download on a search result: into your download folder
+        downloads.enqueue_download(offer["user"], offer["folder"] + "\\" + file["name"], size=file["size"],
+                                   file_attributes=attrs)
+        self.database.mark_file_downloaded(offer["id"], file["number"], time.time())
+        self.log("Telegram Notify: downloading %s from %s (asked from Telegram).",
+                 (offer["folder"] + "\\" + file["name"], offer["user"]))
+        return "⬇️ Downloading %s from %s." % (file["name"], offer["user"])
+
+    @staticmethod
+    def offer_files(offer):
+        """How many files a find has, from its details ("106 files, FLAC, 3.2 GB, …")."""
+
+        match = re.match(r"(\d+) files?\b", offer["details"] or "")
+        return int(match.group(1)) if match else 0
+
+    def ask_big_download(self, offer, files, chat_id, topic):
+        """Big folders: ask first, with Download all and Cancel buttons."""
+
+        folder_name = offer["folder"].rpartition("\\")[2] or offer["folder"]
+        shown = self.offer_files(offer)
+        details = offer["details"] if files == shown else \
+            "the find showed %d of them, the folder has more, e.g. covers or scans" % shown
+        params = {"chat_id": chat_id,
+                  "text": "⚠️ Download all %d files of %s from %s?\n(%s)" % (
+                      files, folder_name, offer["user"], details),
+                  "reply_markup": {"inline_keyboard": [[
+                      {"text": "⬇️ Download all %d" % files, "callback_data": "dly:" + offer["id"]},
+                      {"text": "✖️ Cancel", "callback_data": "dln:" + offer["id"]}]]}}
+
+        if topic:
+            params["message_thread_id"] = topic
+
+        self.send_message(params)
+
+    def answer_big_download(self, kind, offer_id, chat_id, topic, message_id):
+        offer = self.database.get_offer(offer_id)
+
+        if offer is None:
+            text = "That find is too old. Search for it again in Nicotine+."
+        elif kind == "dly":
+            text = self.download_offer(offer, chat_id, topic, confirmed=True)
+        else:
+            folder_name = offer["folder"].rpartition("\\")[2] or offer["folder"]
+            text = "✖️ Not downloading %s from %s." % (folder_name, offer["user"])
+
+        if self.sender is not None and message_id and text:
+            # Replace the question, so its buttons go away
+            self.sender.send(self.token(), "editMessageText",
+                             {"chat_id": chat_id, "message_id": message_id, "text": text})
+
+        return text
+
+    def download_offer(self, offer, chat_id=None, topic=None, confirmed=False):
+        """Download a find. Returns what to tell you, or None when it asked first."""
+
         if not self.settings["remote_downloads"]:
             return "Downloading from Telegram is turned off in the plugin's settings."
 
@@ -1341,7 +1831,19 @@ class Plugin(BasePlugin):
         if downloads is None:
             return "Nicotine+ isn't ready yet, try again in a moment."
 
-        # Like Download Folder in search results: the whole folder, saved as a folder
+        files = self.offer_files(offer)
+        limit = int(self.settings["confirm_files"] or 0)
+
+        if not confirmed and chat_id and limit and files >= limit:
+            self.ask_big_download(offer, files, chat_id, topic)
+            return None
+
+        # Like Download Folder in search results: the whole folder, saved as a folder.
+        # Remembered, so Nicotine+'s "Download 100+ files?" window is answered here (or asked
+        # in Telegram) and doesn't wait for a click in Nicotine+.
+        self.telegram_folders[(offer["user"], offer["folder"])] = {
+            "offer_id": offer["id"], "chat_id": chat_id, "topic": topic, "confirmed": confirmed,
+            "time": time.monotonic()}
         downloads.enqueue_folder(offer["user"], offer["folder"])
         self.database.mark_downloaded(offer["id"], time.time())
         self.log("Telegram Notify: downloading %s from %s (asked from Telegram).", (offer["folder"], offer["user"]))
@@ -1350,6 +1852,55 @@ class Plugin(BasePlugin):
             self.ask_remove_wish(offer, chat_id, topic)
 
         return "⬇️ Downloading %s from %s." % (folder_name, offer["user"])
+
+    # Big folders started from Telegram #
+    #
+    # Nicotine+ asks "Download 106 files?" in its own window when a folder has more than 100
+    # files, and waits for a click there. For folders started from Telegram, the plugin answers
+    # instead: it downloads when you already said yes in Telegram (or it's under your limit),
+    # else it asks in Telegram. Folders you download in Nicotine+ itself still get its window.
+
+    TELEGRAM_FOLDER_SECONDS = 3600
+
+    def hook_large_folders(self):
+        all_callbacks = getattr(events, "_callbacks", None)
+
+        if all_callbacks is not None:
+            claim_large_folders(all_callbacks.setdefault(LARGE_FOLDER_EVENT, []),
+                                self.is_telegram_folder, self.on_large_folder)
+
+    def unhook_large_folders(self):
+        callbacks = getattr(events, "_callbacks", {}).get(LARGE_FOLDER_EVENT)
+
+        if callbacks is not None:
+            release_large_folders(callbacks, self.is_telegram_folder, self.on_large_folder)
+
+    def is_telegram_folder(self, username, folder_path):
+        return (username, folder_path) in self.telegram_folders
+
+    def on_large_folder(self, username, folder_path, num_files, download_callback, callback_args):
+        started = self.telegram_folders.pop((username, folder_path), None)
+
+        if started is None:
+            return
+
+        limit = int(self.settings["confirm_files"] or 0)
+
+        if started["confirmed"] or not limit or num_files < limit:
+            download_callback(*callback_args)
+            return
+
+        # Bigger than the find showed (e.g. only its FLAC files were counted): ask in Telegram
+        offer = self.database.get_offer(started["offer_id"]) if self.database is not None else None
+
+        if offer is None or not started["chat_id"]:
+            download_callback(*callback_args)
+            return
+
+        self.database.mark_downloaded(offer["id"], None)
+        self.ask_big_download(offer, num_files, started["chat_id"], started["topic"])
+        self.log("Telegram Notify: %s from %s has %d files, asking in Telegram first.",
+                 (folder_path, username, num_files))
 
     # Online and offline #
 
@@ -1450,6 +2001,11 @@ class Plugin(BasePlugin):
             self.send_held()
 
         now = time.monotonic()
+
+        for key, started in list(self.telegram_folders.items()):
+            if now - started["time"] > self.TELEGRAM_FOLDER_SECONDS:
+                # Nicotine+ never got the folder's contents (or it was small)
+                del self.telegram_folders[key]
 
         for key, folder in list(self.folders.items()):
             if now >= folder["check_at"]:
@@ -1629,7 +2185,8 @@ class Plugin(BasePlugin):
             return
 
         if msg.token in self.remote_searches:
-            self.add_results(self.remote_searches[msg.token]["found"], msg)
+            remote = self.remote_searches[msg.token]
+            self.add_results(remote["found"], msg, self.remote_search_filters(remote.get("file_types")))
             return
 
         if not self.settings["notify_wishlist"]:
@@ -1642,7 +2199,7 @@ class Plugin(BasePlugin):
 
         results = self.wishes.setdefault(search.term, {
             "found": {}, "send_at": time.monotonic() + self.WISHLIST_COLLECT_SECONDS})
-        self.add_results(results["found"], msg)
+        self.add_results(results["found"], msg, self.get_search_filters())
 
     SPLIT_DIGITS = re.compile(r"(?:[|&\s])+(?<![<>!=]\s)")
     SPLIT_TEXT = re.compile(r"(?:[|&,;\s])+(?<!!\s)")
@@ -1762,11 +2319,9 @@ class Plugin(BasePlugin):
 
         return True
 
-    def add_results(self, found, msg):
+    def add_results(self, found, msg, filters):
         """Add a search response to found: {(user, folder): what's in it}, skipping files
-        your default search filters would hide."""
-
-        filters = self.get_search_filters()
+        the filters (your default search filters, unless a /search chose others) would hide."""
 
         for _code, path, size, _ext, attrs in msg.list:
             if not self.passes_filters(filters, str(path), attrs, bool(msg.freeulslots)):
@@ -1779,6 +2334,9 @@ class Plugin(BasePlugin):
             result["files"] += 1
             result["size"] += size or 0
             extension = os.path.splitext(name)[1].lstrip(".").lower()
+
+            if len(result.setdefault("names", [])) < self.MAX_LISTED_FILES:
+                result["names"].append((name, size or 0, dict(attrs or {})))
 
             if extension in self.AUDIO:
                 result["formats"][extension] += 1
@@ -1824,10 +2382,12 @@ class Plugin(BasePlugin):
             self.database.mark_seen(remote["wish"], found, time.time())
 
         if not found:
-            self.reply(remote["chat_id"], remote["topic"], "🔎 No results for \"%s\"." % term)
+            self.reply(remote["chat_id"], remote["topic"], "🔎 No results for \"%s\"%s." % (
+                term, self.describe_file_types(remote.get("file_types"))))
             return
 
-        heading = "🔎 Added to wishlist and searched: %s" % term if remote["wish"] else "🔎 Search: %s" % term
+        heading = "🔎 Added to wishlist and searched: %s" % term if remote["wish"] else \
+            "🔎 Search: %s%s" % (term, self.describe_file_types(remote.get("file_types")))
         self.send_results(heading, "result", term, found, remote["chat_id"], remote["topic"])
 
     def send_results(self, heading, what, wish, found, chat_id, topic):
@@ -1838,17 +2398,25 @@ class Plugin(BasePlugin):
             return
 
         now = time.time()
-        best = sorted(found.items(), key=lambda item: self.rank(item[1]), reverse=True)
-        best = best[:max(1, int(self.settings["wishlist_matches"]))]
-        offer_ids = []
-        buttons = []
+        ranked = sorted(found.items(), key=lambda item: self.rank(item[1]), reverse=True)[:self.MAX_RESULTS]
+        offers = []
 
-        for number, ((user, folder), result) in enumerate(best, start=1):
-            offer_ids.append(self.database.add_offer(wish, user, folder, number, self.describe(result), now))
-            buttons.append({"text": "⬇️ %d" % number, "callback_data": "dl:" + offer_ids[-1]})
+        for number, ((user, folder), result) in enumerate(ranked, start=1):
+            details = self.describe(result)
+            offer_id = self.database.add_offer(wish, user, folder, number, details, now)
+            # Not music (e.g. books): keep the file names, for the 📂 button
+            listed = bool(self.settings["file_buttons"] and not result["formats"] and result.get("names"))
 
-        text = self.format_results(heading, what, found, best)
-        markup = [buttons] if self.settings["remote_downloads"] else None
+            if listed:
+                self.database.add_offer_files(offer_id, sorted(result["names"], key=lambda item: item[0].lower()))
+
+            offers.append({"id": offer_id, "user": user, "folder": folder, "number": number, "details": details,
+                           "downloaded_at": None, "listed": listed})
+
+        users = {user for user, _folder in found}
+        summary = "%s from %s." % (self.plural(len(found), what), self.plural(len(users), "user"))
+        text, markup = self.results_page(heading, summary, offers, 0)
+        offer_ids = [offer["id"] for offer in offers]
 
         if chat_id is None:
             self.notify(text, "wishlist", buttons=markup, offer_ids=offer_ids)
@@ -1899,18 +2467,87 @@ class Plugin(BasePlugin):
         bitrate = max(result["bitrates"]) if result["bitrates"] else 0
         return (result["free"], lossless > 0, bitrate, result["files"], result["speed"], -result["queue"])
 
-    def format_results(self, heading, what, found, best):
-        users = {user for user, _folder in found}
-        lines = [heading, "%s from %s. Best:" % (self.plural(len(found), what), self.plural(len(users), "user"))]
+    def page_size(self):
+        return max(1, int(self.settings["wishlist_matches"]))
 
-        for number, ((user, folder), result) in enumerate(best, start=1):
-            folder_name = folder.rpartition("\\")[2] or folder
-            lines.append("%d. %s: %s (%s)" % (number, user, folder_name, self.describe(result)))
+    def results_page(self, heading, summary, offers, page):
+        """(text, buttons) for one page of a search or wishlist message. The numbers go on
+        from page to page, so replying with any of them works."""
+
+        size = self.page_size()
+        pages = (len(offers) - 1) // size + 1
+        page = max(0, min(page, pages - 1))
+        shown = offers[page * size:(page + 1) * size]
+        where = "Best:" if page == 0 else "Best %d to %d of %d:" % (shown[0]["number"], shown[-1]["number"], len(offers))
+        lines = [heading, "%s %s" % (summary, where)]
+        downloads, navigation = [], []
+
+        for offer in shown:
+            folder_name = offer["folder"].rpartition("\\")[2] or offer["folder"]
+            done = " · ⬇️ downloading" if offer["downloaded_at"] else ""
+            lines.append("%d. %s: %s (%s)%s" % (offer["number"], offer["user"], folder_name, offer["details"], done))
+            downloads.append({"text": "⬇️ %d" % offer["number"], "callback_data": "dl:" + offer["id"]})
+
+        files = [{"text": "📂 %d" % offer["number"], "callback_data": "of:%s:0" % offer["id"]}
+                 for offer in shown if self.settings["remote_downloads"] and self.settings["file_buttons"]
+                 and self.is_listed(offer)]
 
         if self.settings["remote_downloads"]:
             lines.append("Tap a number below, or reply with it, to download that folder.")
 
-        return "\n".join(lines)
+        if files:
+            lines.append("📂 shows the files in a folder, to download single ones.")
+
+        if page > 0:
+            navigation.append({"text": "◀ Previous", "callback_data": "rp:%d" % (page - 1)})
+
+        if page < pages - 1:
+            following = min(size, len(offers) - (page + 1) * size)
+            navigation.append({"text": "Next %d ▶" % following, "callback_data": "rp:%d" % (page + 1)})
+
+        rows = ([downloads] if self.settings["remote_downloads"] else []) + ([files] if files else []) \
+            + ([navigation] if navigation else [])
+        return "\n".join(lines), rows or None
+
+    def is_listed(self, offer):
+        try:
+            return bool(offer["listed"])
+        except (KeyError, IndexError):
+            return False
+
+    def turn_results_page(self, value, message):
+        """Next and Previous under a search or wishlist message: show other results in it."""
+
+        chat_id = str((message.get("chat") or {}).get("id", ""))
+        message_id = message.get("message_id")
+        offers = self.database.get_message_offers(chat_id, message_id) if message_id else []
+
+        if not offers:
+            return "Those results are too old. Search again."
+
+        listed = self.database.listed_offers(offer["id"] for offer in offers)
+        offers = [dict(offer, listed=offer["id"] in listed) for offer in offers]
+
+        try:
+            page = int(value)
+        except ValueError:
+            page = 0
+
+        # The heading and the count stay as they were sent
+        lines = (message.get("text") or "").split("\n")
+        heading = lines[0] or "🔎 Results"
+        summary = lines[1].split(". ")[0] + "." if len(lines) > 1 else ""
+        text, rows = self.results_page(heading, summary, offers, page)
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:4000],
+                  "disable_web_page_preview": True}
+
+        if rows:
+            params["reply_markup"] = {"inline_keyboard": rows}
+
+        if self.sender is not None:
+            self.sender.send(self.token(), "editMessageText", params)
+
+        return None
 
     # Test button in the plugin's settings #
 
@@ -1948,15 +2585,11 @@ class Plugin(BasePlugin):
             if not state["active"]:
                 return
 
-            # After every plugin's changes, so the size we set is the one used
-            ours = (plugin.SETTINGS_WIDTH, plugin.SETTINGS_HEIGHT)
+            # After every plugin's changes, so the size set is the one used
+            if plugin.internal_name:
+                settings_window_sizes(dialog_class)[plugin.internal_name] = (plugin.SETTINGS_WIDTH, plugin.SETTINGS_HEIGHT)
 
-            if getattr(dialog, "plugin_id", None) == plugin.internal_name:
-                dialog.default_width, dialog.default_height = ours
-
-            elif (getattr(dialog, "default_width", None), getattr(dialog, "default_height", None)) == ours:
-                # Leave other plugins at Nicotine+'s size
-                dialog.default_width, dialog.default_height = plugin.NICOTINE_SETTINGS_SIZE
+            size_settings_window(dialog)
 
         def add_options(dialog, *args, **kwargs):
             original(dialog, *args, **kwargs)
@@ -1972,6 +2605,9 @@ class Plugin(BasePlugin):
         hooks = [("_add_options", original, add_options)]
 
         if original_update is not None:
+            if self.internal_name:
+                settings_window_sizes(dialog_class)[self.internal_name] = (self.SETTINGS_WIDTH, self.SETTINGS_HEIGHT)
+
             dialog_class.update_settings = update_settings
             hooks.append(("update_settings", original_update, update_settings))
 
@@ -1983,6 +2619,7 @@ class Plugin(BasePlugin):
 
         dialog_class, hooks, state = self.settings_hook
         state["active"] = False         # if another plugin wrapped ours, it now just passes through
+        settings_window_sizes(dialog_class).pop(self.internal_name, None)
 
         for name, original, ours in hooks:
             if dialog_class.__dict__.get(name) is ours:

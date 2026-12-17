@@ -5,12 +5,13 @@ Checks every album you download as soon as all its files have finished, then fil
 - **Good albums** are renamed from their tags and moved, e.g. to Navidrome's *To be Sorted* folder:
   `Artist/Year - Album/01 - Title.flac`
 - **Rejected albums** (fake FLAC, broken files, missing tracks) go to a *Rejected* folder, and Telegram tells you why, with a **🔎 Find another copy** button.
+- **A spectrogram on Telegram** of one random track (a fake one, if any) comes with each result, with the cut-off marked like Fakin' The Funk. Tap **💾 Save next to the track** to keep it with the file.
 
 ## What it checks
 
 | Check | How |
 |---|---|
-| Fake lossless files | FLACs (and other lossless files) made from MP3s. MP3 and AAC encoders cut off the high sounds sharply, around 16 kHz at 128 kbps and 20 kHz at 320 kbps. Real recordings fade out gradually instead. Up to 6 tracks spread over the album are looked at; if at least half of them have a sharp cut, the album is rejected. |
+| Fake lossless files | FLACs (and other lossless files) made from MP3s. MP3 and AAC encoders cut off the high sounds sharply, around 16 kHz at 128 kbps and 20 kHz at 320 kbps. Real recordings fade out gradually instead. Up to 6 tracks spread over the album are looked at; if at least half of them have a sharp cut, the album is rejected. Short clicks that reach the top don't hide a cut: each band's level is the middle one of the pieces looked at. |
 | Broken or cut-off files | Every audio file is decoded in full. Errors, or a file that stops early (e.g. a FLAC that plays 2:10 of 3:21), reject the album. |
 | Missing tracks | From the track numbers: 1, 2, 4 means 3 is missing. Track totals (3/10) count too. Vinyl numbers (A1, B2) and albums without track numbers aren't checked. |
 | Tags | Every track needs a title, track number, album, artist and year to be renamed. If any are missing, the album is still moved, with its original names, and the message says which tags are missing. |
@@ -53,6 +54,20 @@ Moved to Rejected/Darkthrone - Transilvanian Hunger [FLAC]
 [🔎 Find another copy]
 ```
 
+Then a spectrogram of one random track (a fake one, if any):
+
+```
+[picture: the spectrogram, with a cyan line along the cut]
+📊 Darkthrone - Transilvanian Hunger
+03 - Transilvanian Hunger.flac
+Cut-off 16.5 kHz  -  looks made from a 128 kbps (or lower) MP3/AAC
+[💾 Save next to the track]
+```
+
+**Save next to the track** copies it to `03 - Transilvanian Hunger - spectrogram.png` beside the file (in the Rejected or sorted folder, wherever the track went), and the button turns into **🗑 Delete it from next to the track**, to take it away again. Nothing is saved unless you ask. The pictures sent are kept in the Nicotine+ data folder (`download_checker_spectrograms`) for 14 days so the buttons keep working, then cleared away.
+
+Frequency goes up the side, time across. A flat "ceiling" with nothing above it is an MP3's cut; real recordings fade out gradually and reach higher. The label needs a font on the system (DejaVu, Noto, Liberation…); without one, only the line is drawn. Lossy tracks (MP3 etc.) get the picture without a line.
+
 **Find another copy** hands the album to [Better Wishlist](../Better-Wishlist-for-Nicotine/): it goes back on your wishlist, and the copy that was turned down is skipped. Without Better Wishlist, it's added to Nicotine+'s wishlist.
 
 The **Rejected** folder gets an empty `.ndignore` file, so Navidrome skips it. Otherwise Better Wishlist would find the rejected copy in Navidrome and think you already have it.
@@ -83,6 +98,8 @@ Change `~/Applications/Nicotine/data` to the folder you mount as `/data`. When t
 |---|---|
 | Find broken or cut-off files | Decodes every file in full (needs ffmpeg). |
 | Find fake lossless files | Looks for the sharp cut MP3s leave (needs ffmpeg). |
+| Send a spectrogram on Telegram | Default on. One random track's spectrogram (a fake one, if any) after each result, with a button to save it next to the track. Needs ffmpeg and Telegram Notify. |
+| Save spectrograms of every track of fake albums | Default off. Saves a marked picture next to every track of a fake album straight away, without asking. |
 | Also count a sharp cut at 20 kHz as fake | Catches FLACs made from 320 kbps MP3s. Off by default, since some real CDs from the 80s and 90s look like that too. |
 | Find missing tracks | From the track numbers. |
 | Move good albums / Folder for good albums | Where good albums go. Default `/shared/To be Sorted`. |

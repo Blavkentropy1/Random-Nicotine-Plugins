@@ -19,6 +19,7 @@ import math
 import operator
 import os
 import queue
+import random
 import re
 import shutil
 import struct
@@ -563,21 +564,26 @@ class Spectrum:
         if len(pieces) < 4:
             return None
 
-        total = [0.0] * (size // 2 + 1)
-
-        for piece in pieces:
-            for index, value in enumerate(self.power(piece)):
-                total[index] += value
-
         bin_hz = rate / size
         top = min(rate / 2, 24000)
-        bands = []
+        ranges = []
         start = 0
 
         while start + self.BAND <= top:
-            bins = range(int(start / bin_hz), max(int(start / bin_hz) + 1, int((start + self.BAND) / bin_hz)))
-            bands.append(self.to_db(sum(total[index] for index in bins) / len(bins)))
+            ranges.append(range(int(start / bin_hz), max(int(start / bin_hz) + 1, int((start + self.BAND) / bin_hz))))
             start += self.BAND
+
+        # Each band's level in each piece, then the middle one of those: a click or two
+        # reaching up to 22 kHz can't hide the cut, real high sounds (in most pieces) still count
+        levels = [[] for _bins in ranges]
+
+        for piece in pieces:
+            power = self.power(piece)
+
+            for band, bins in enumerate(ranges):
+                levels[band].append(sum(power[index] for index in bins) / len(bins))
+
+        bands = [self.to_db(sorted(values)[len(values) // 2]) for values in levels]
 
         def average(levels):
             return self.to_db(sum(10 ** (level / 10) for level in levels) / len(levels))
@@ -606,6 +612,13 @@ def guess_source(hertz):
     if hertz < 19750:
         return "a 256 kbps or V0 MP3"
     return "a 320 kbps MP3"
+
+
+def spectrogram_label(hertz):
+    if hertz is None:
+        return "No sharp cut-off found"
+
+    return "Cut-off %.1f kHz  -  looks made from %s" % (hertz / 1000, guess_source(hertz))
 
 
 # ffmpeg #
@@ -660,6 +673,79 @@ class Ffmpeg:
 
         return (errors[0] if errors else None), seconds
 
+    # Spectrogram pictures: the plot is this big, and ffmpeg puts its scale around it
+    PICTURE_W, PICTURE_H = 1600, 800
+    FONTS = ("DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf", "DejaVuSans.ttf",
+             "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf", "FreeSansBold.ttf", "arialbd.ttf")
+    font = None
+
+    @classmethod
+    def find_font(cls):
+        """A font file for the label, or "" if there's none (then only the line is drawn)."""
+
+        if cls.font is None:
+            roots = ["/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.fonts"),
+                     os.path.expanduser("~/.local/share/fonts"), "C:\\Windows\\Fonts", "/System/Library/Fonts",
+                     "/Library/Fonts"]
+            found = {}
+
+            for root in roots:
+                for folder, _subfolders, files in os.walk(root):
+                    for name in files:
+                        if name in cls.FONTS:
+                            found.setdefault(name, os.path.join(folder, name))
+
+            cls.font = next((found[name] for name in cls.FONTS if name in found), "")
+
+        return cls.font
+
+    @staticmethod
+    def filter_text(text):
+        """text for a filter option in single quotes."""
+
+        return text.replace("\\", "/").replace("'", "").replace(":", "\\:").replace("%", "")
+
+    def spectrogram(self, path, picture, rate=44100, cutoff=None, label=None):
+        """Draws the file's spectrogram (frequency up, time across, with a scale) into a
+        PNG. With a cutoff, a line marks it and label says what it means, like Fakin' The
+        Funk. Returns the error, or None."""
+
+        graph = "aformat=channel_layouts=mono,showspectrumpic=s=%dx%d:legend=1" % (self.PICTURE_W, self.PICTURE_H)
+        # Where ffmpeg puts the plot inside the picture (see showspectrumpic's legend)
+        left, top = int((math.log10(rate) + 1) * 25), 64
+        line = None
+        marks = []
+
+        if cutoff and rate:
+            line = top + round(self.PICTURE_H * (1 - min(cutoff, rate / 2) / (rate / 2)))
+            marks.append("drawbox=x=%d:y=%d:w=%d:h=3:color=0x00E5FF@0.95:t=fill" % (left, line - 1, self.PICTURE_W))
+
+        font = self.find_font()
+
+        if label and font:
+            y = top + 14 if line is None else max(top + 8, line - 52)
+            marks.append("drawtext=fontfile='%s':text='%s':x=%d:y=%d:fontsize=28:fontcolor=white:box=1:"
+                         "boxcolor=black@0.65:boxborderw=10" % (
+                             self.filter_text(font), self.filter_text(label), left + 18, y))
+
+        error = None
+
+        # If the label can't be drawn (no font support), still draw the line, then just the picture
+        for attempt in (marks, [mark for mark in marks if not mark.startswith("drawtext")], []):
+            result = self.run(["-v", "error", "-y", "-i", path, "-lavfi", ",".join([graph, *attempt]),
+                               "-frames:v", "1", picture], timeout=300)
+
+            if not result.returncode and os.path.exists(picture):
+                return None
+
+            errors = [line.strip() for line in result.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+            error = error or (errors[0] if errors else "ffmpeg couldn't draw it")
+
+            if not attempt:
+                break
+
+        return error
+
     def samples(self, path, start, seconds):
         result = self.run(["-v", "error", "-ss", "%.2f" % start, "-t", str(seconds), "-i", path, "-map", "0:a:0",
                            "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "-"], timeout=120)
@@ -685,6 +771,8 @@ class Album:
         self.problems = []      # reasons to reject it
         self.notes = []         # worth knowing, but it's still good
         self.fake = []          # (file name, cutoff Hz) of fake lossless files
+        self.moved = {}         # old path -> new path of the files moved
+        self.picture = None     # spectrogram of one track for Telegram: {"path", "track", "label"}
         self.destination = None
         self.renamed = False
         self.left_behind = []
@@ -841,32 +929,41 @@ class Checker:
     def minutes(seconds):
         return "%d:%02d" % (seconds // 60, seconds % 60)
 
+    def fake_limit(self):
+        return 20750 if self.settings["check_320"] else 19750
+
+    def measure(self, track):
+        """(cutoff Hz, drop dB) of the sharpest cut in the track, or None."""
+
+        probe = track["probe"]
+        seconds = probe.get("seconds") or 0
+        rate = probe.get("rate") or 44100
+
+        if seconds < 3 * Spectrum.SEGMENT_SECONDS:
+            starts = [0]
+        else:
+            starts = [seconds * part for part in Spectrum.SEGMENTS]
+
+        samples = array.array("h")
+
+        for start in starts:
+            samples.extend(self.ffmpeg.samples(track["path"], start, Spectrum.SEGMENT_SECONDS))
+
+        return self.spectrum.cutoff(samples, rate)
+
     def check_fake(self, album, lossless):
         count = min(len(lossless), self.MAX_FAKE_CHECKS)
         picked = [lossless[round(index * (len(lossless) - 1) / max(1, count - 1))] for index in range(count)]
         picked = list({id(track): track for track in picked}.values())
-        limit = 20750 if self.settings["check_320"] else 19750
+        limit = self.fake_limit()
         checked = 0
 
         for track in picked:
-            probe = track["probe"]
-            seconds = probe.get("seconds") or 0
-            rate = probe.get("rate") or 44100
-
-            if seconds < 3 * Spectrum.SEGMENT_SECONDS:
-                starts = [0]
-            else:
-                starts = [seconds * part for part in Spectrum.SEGMENTS]
-
-            samples = array.array("h")
-
             try:
-                for start in starts:
-                    samples.extend(self.ffmpeg.samples(track["path"], start, Spectrum.SEGMENT_SECONDS))
+                result = self.measure(track)
             except (OSError, subprocess.SubprocessError):
                 continue
 
-            result = self.spectrum.cutoff(samples, rate)
             checked += 1
 
             if result is not None and result[0] < limit:
@@ -987,7 +1084,9 @@ class Checker:
                 destination = os.path.join(target, os.path.relpath(path, album.folder))
 
             os.makedirs(os.path.dirname(destination), exist_ok=True)
-            shutil.move(path, self.free_path(destination))
+            destination = self.free_path(destination)
+            shutil.move(path, destination)
+            album.moved[path] = destination
 
         if self.settings["delete_left_behind"]:
             for path in album.left_behind:
@@ -1016,6 +1115,88 @@ class Checker:
         if not os.path.exists(path):
             with open(path, "w", encoding="utf-8"):
                 pass
+
+    # Spectrograms #
+
+    def save_spectrograms(self, album):
+        """For a fake album: a picture of every lossless track's spectrogram next to it
+        ("01 - Song - spectrogram.png"), with the cut-off marked, to see it for yourself."""
+
+        if not (album.rejected and album.fake and self.ffmpeg and self.settings["fake_spectrograms"]):
+            return
+
+        found = dict(album.fake)
+        saved, failed = 0, None
+
+        for track in album.audio:
+            codec = track["probe"].get("codec") or ""
+
+            if codec not in LOSSLESS_CODECS and not codec.startswith("pcm_"):
+                continue
+
+            name = os.path.basename(track["path"])
+            hertz = found.get(name)
+
+            try:
+                if name not in found:
+                    result = self.measure(track)
+                    hertz = result[0] if result and result[0] < self.fake_limit() else None
+
+                path = album.moved.get(track["path"], track["path"])
+                picture = self.free_path(os.path.splitext(path)[0] + " - spectrogram.png")
+                error = self.ffmpeg.spectrogram(path, picture, rate=track["probe"].get("rate") or 44100,
+                                                cutoff=hertz, label=spectrogram_label(hertz))
+            except (OSError, subprocess.SubprocessError) as exception:
+                error = str(exception)
+
+            if error:
+                failed = failed or error
+            else:
+                saved += 1
+
+        if saved:
+            album.notes.append("Spectrogram%s of %s saved next to %s, with the cut-off marked" % (
+                "s" if saved > 1 else "", "the track" if saved == 1 else "all %d tracks" % saved,
+                "it" if saved == 1 else "them"))
+
+        if failed:
+            album.notes.append("Couldn't draw a spectrogram: %s" % failed)
+
+    def telegram_picture(self, album):
+        """A spectrogram of one random track (a fake one, if any) for Telegram, in the
+        plugin's own folder: it's only saved next to the track if you ask."""
+
+        folder = self.settings.get("_picture_folder")
+
+        if not (folder and album.audio and self.ffmpeg and self.settings["telegram"]
+                and self.settings["telegram_spectrogram"]):
+            return
+
+        found = dict(album.fake)
+        fakes = [track for track in album.audio if os.path.basename(track["path"]) in found]
+        track = random.choice(fakes or album.audio)
+        name = os.path.basename(track["path"])
+        codec = track["probe"].get("codec") or ""
+        lossless = codec in LOSSLESS_CODECS or codec.startswith("pcm_")
+        hertz, label = found.get(name), None
+
+        try:
+            if lossless:
+                if name not in found:
+                    result = self.measure(track)
+                    hertz = result[0] if result and result[0] < self.fake_limit() else None
+
+                label = spectrogram_label(hertz)
+
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, uuid.uuid4().hex[:12] + ".png")
+            error = self.ffmpeg.spectrogram(album.moved.get(track["path"], track["path"]), path,
+                                            rate=track["probe"].get("rate") or 44100, cutoff=hertz, label=label)
+        except (OSError, subprocess.SubprocessError) as exception:
+            error = str(exception)
+
+        if error is None:
+            album.picture = {"path": path, "track": album.moved.get(track["path"], track["path"]), "label": label}
 
     # All of it #
 
@@ -1063,28 +1244,73 @@ class Checker:
             album.destination = None
             album.renamed = False
 
+        self.save_spectrograms(album)
+        self.telegram_picture(album)
         return album
 
 
 # Plugin #
 
+# Settings window size #
+#
+# Nicotine+ shows every plugin's settings in one window, 600 x 425. BlavkEntropy1's plugins
+# open theirs bigger: each puts its size in PluginSettings.plugin_window_sizes and wraps the
+# method that fills the window in, and every wrapper sets the size the same way. So it doesn't
+# matter which plugin wraps which, or which is turned off first.
+
+NICOTINE_SETTINGS_SIZE = (600, 425)
+
+
+def settings_window_sizes(dialog_class):
+    sizes = dialog_class.__dict__.get("plugin_window_sizes")
+
+    if sizes is None:
+        sizes = {}
+        dialog_class.plugin_window_sizes = sizes
+
+    return sizes
+
+
+def size_settings_window(dialog):
+    """Size the settings window for the plugin it's opening, once it's filled in."""
+
+    sizes = getattr(type(dialog), "plugin_window_sizes", None) or {}
+    size = sizes.get(getattr(dialog, "plugin_id", None))
+    current = (getattr(dialog, "default_width", None), getattr(dialog, "default_height", None))
+
+    if size:
+        dialog.default_width, dialog.default_height = size
+        dialog.plugin_window_size = tuple(size)
+
+    elif current == getattr(dialog, "plugin_window_size", None):
+        # A plugin that chose no size: back to Nicotine+'s (a size Anti-Leecher set is left alone)
+        dialog.default_width, dialog.default_height = NICOTINE_SETTINGS_SIZE
+        dialog.plugin_window_size = None
+
+
 class Plugin(BasePlugin):
 
     TICK_SECONDS = 5
+    SETTINGS_WIDTH = 900
+    SETTINGS_HEIGHT = 900
     SETTLE_SECONDS = 20             # wait after the last file, in case more are coming
     BUSY_CHECK_SECONDS = 60
     MAX_WAIT_SECONDS = 24 * 3600    # give up waiting for an album still downloading
     MAX_REMEMBERED = 200            # rejected albums kept for the Telegram button
+    PICTURE_DAYS = 14               # spectrograms sent to Telegram can be saved for this long
     STATE_NAME = "download_checker.json"
     UNFINISHED_IGNORED = ("Finished", "Filtered")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+        self.size_hook = None
         self.settings = {
             "check_broken": True,
             "check_fake": True,
             "check_320": False,
+            "telegram_spectrogram": True,
+            "fake_spectrograms": False,
             "check_missing": True,
             "move_good": True,
             "good_folder": "/shared/To be Sorted",
@@ -1110,6 +1336,16 @@ class Plugin(BasePlugin):
             "check_320": {
                 "description": "Also count a sharp cut at 20 kHz as fake. This catches FLACs made from 320 kbps "
                                "MP3s, but some real old CDs look like that too.",
+                "type": "bool"
+            },
+            "telegram_spectrogram": {
+                "description": "With each result on Telegram, send a spectrogram of one random track (a fake one "
+                               "if there are any), with a button to save it next to the track",
+                "type": "bool"
+            },
+            "fake_spectrograms": {
+                "description": "Also save a spectrogram of every track of a fake album next to it, straight away "
+                               "(\"01 - Song - spectrogram.png\")",
                 "type": "bool"
             },
             "check_missing": {
@@ -1176,13 +1412,14 @@ class Plugin(BasePlugin):
         self.jobs = queue.Queue()
         self.worker = None
         self.timer_id = None
-        self.state = {"rejected": {}}
+        self.state = {"rejected": {}, "pictures": {}}
         self.held_told = {}         # album folder -> unfinished count already told about
 
     # Start and stop #
 
     def loaded_notification(self):
         self.load_state()
+        self.save_state()           # clears out old pictures
         self.worker = threading.Thread(target=self.work, name="DownloadChecker", daemon=True)
         self.worker.start()
         self.timer_id = events.schedule(delay=self.TICK_SECONDS, callback=self.tick, repeat=True)
@@ -1202,6 +1439,63 @@ class Plugin(BasePlugin):
 
         self.jobs.put(None)
         self.save_state()
+        self.remove_settings_size()
+
+    # Settings window #
+
+    def install_settings_size(self):
+        """Open this plugin's settings window bigger (see size_settings_window)."""
+
+        if self.size_hook is not None:
+            return
+
+        module = sys.modules.get("pynicotine.gtkgui.dialogs.pluginsettings")
+
+        if module is None and "pynicotine.gtkgui.application" in sys.modules:
+            # The window is running but Preferences hasn't been opened yet: load the settings
+            # window now, so it's the right size the first time
+            try:
+                import importlib
+                module = importlib.import_module("pynicotine.gtkgui.dialogs.pluginsettings")
+            except Exception:
+                module = None
+
+        dialog_class = getattr(module, "PluginSettings", None)
+        original = getattr(dialog_class, "update_settings", None)
+
+        if original is None:
+            return
+
+        plugin = self
+        state = {"active": True}
+
+        def update_settings(dialog, *args, **kwargs):
+            original(dialog, *args, **kwargs)
+
+            if state["active"]:
+                plugin.register_settings_size(dialog_class)
+                size_settings_window(dialog)
+
+        self.register_settings_size(dialog_class)
+        dialog_class.update_settings = update_settings
+        self.size_hook = (dialog_class, original, update_settings, state)
+
+    def register_settings_size(self, dialog_class):
+        if self.internal_name:
+            settings_window_sizes(dialog_class)[self.internal_name] = (self.SETTINGS_WIDTH, self.SETTINGS_HEIGHT)
+
+    def remove_settings_size(self):
+        if self.size_hook is None:
+            return
+
+        dialog_class, original, ours, state = self.size_hook
+        state["active"] = False         # if another plugin wrapped ours, it now just passes through
+        settings_window_sizes(dialog_class).pop(self.internal_name, None)
+
+        if dialog_class.__dict__.get("update_settings") is ours:
+            dialog_class.update_settings = original
+
+        self.size_hook = None
 
     # Saved state #
 
@@ -1226,11 +1520,19 @@ class Plugin(BasePlugin):
         except (OSError, ValueError):
             pass
 
+        self.state.setdefault("pictures", {})
+
     def save_state(self):
         rejected = self.state["rejected"]
 
         while len(rejected) > self.MAX_REMEMBERED:
             del rejected[min(rejected, key=lambda key: rejected[key].get("time", 0))]
+
+        pictures = self.state.setdefault("pictures", {})
+
+        for key, picture in list(pictures.items()):
+            if len(pictures) > self.MAX_REMEMBERED or time.time() - picture.get("time", 0) > self.PICTURE_DAYS * 86400:
+                self.forget_picture(key)
 
         path = self.state_path()
 
@@ -1241,6 +1543,18 @@ class Plugin(BasePlugin):
             os.replace(path + ".tmp", path)
         except OSError as error:
             self.log("Download Checker: couldn't save %s: %s", (path, error))
+
+    def picture_folder(self):
+        return os.path.join(self.data_folder(), "download_checker_spectrograms")
+
+    def forget_picture(self, key):
+        picture = self.state.get("pictures", {}).pop(key, None)
+
+        if picture:
+            try:
+                os.remove(picture["picture"])
+            except OSError:
+                pass
 
     # ffmpeg #
 
@@ -1328,6 +1642,7 @@ class Plugin(BasePlugin):
         return found
 
     def tick(self):
+        self.install_settings_size()        # the settings window only exists once it's needed
         now = time.monotonic()
 
         for folder, album in list(self.pending.items()):
@@ -1372,7 +1687,8 @@ class Plugin(BasePlugin):
 
         self.working.add(folder)
         self.jobs.put((folder, sorted(users), sorted(remote), dict(self.settings,
-                                                                     leave_behind=list(self.settings["leave_behind"])),
+                                                                     leave_behind=list(self.settings["leave_behind"]),
+                                                                     _picture_folder=self.picture_folder()),
                        self.find_ffmpeg()))
         return True
 
@@ -1440,6 +1756,75 @@ class Plugin(BasePlugin):
             buttons = [[{"text": "🔎 Find another copy", "callback_data": "dc:f:" + key}]]
 
         self.tell(text, buttons)
+        self.send_picture(album, name)
+
+    @staticmethod
+    def saved_picture_path(track):
+        return os.path.splitext(track)[0] + " - spectrogram.png"
+
+    @staticmethod
+    def picture_buttons(key, saved):
+        if saved:
+            return [[{"text": "🗑 Delete it from next to the track", "callback_data": "dc:x:" + key}]]
+
+        return [[{"text": "💾 Save next to the track", "callback_data": "dc:k:" + key}]]
+
+    def send_picture(self, album, name):
+        picture = album.picture
+
+        if not picture:
+            return
+
+        plugin = self.find_plugin(lambda plugin: hasattr(plugin, "send_photo")) if self.settings["telegram"] else None
+        key = uuid.uuid4().hex[:12]
+        self.state["pictures"][key] = {"picture": picture["path"], "track": picture["track"], "time": time.time()}
+        saved = os.path.exists(self.saved_picture_path(picture["track"]))
+        caption = "📊 %s\n%s%s" % (self.album_title(album, name), os.path.basename(picture["track"]),
+                                   "\n" + picture["label"] if picture["label"] else "")
+        sent = False
+
+        if plugin is not None:
+            try:
+                sent = plugin.send_photo(picture["path"], caption, "downloads", buttons=self.picture_buttons(key, saved))
+            except Exception as error:
+                self.log("Download Checker: couldn't send the spectrogram to Telegram Notify: %s", error)
+
+        if sent:
+            self.save_state()
+        else:
+            self.forget_picture(key)
+
+    def answer_picture_button(self, kind, key):
+        picture = self.state["pictures"].get(key)
+
+        if picture is None or not os.path.exists(picture["picture"]):
+            return "That picture is too old now."
+
+        track = picture["track"]
+        saved = self.saved_picture_path(track)
+        name = os.path.basename(track)
+
+        if kind == "k":
+            if not os.path.exists(track):
+                return "%s isn't there any more, so there's nowhere to save it." % name
+
+            try:
+                shutil.copyfile(picture["picture"], saved)
+            except OSError as error:
+                return "Couldn't save it: %s" % error
+
+            self.log("Download Checker: saved a spectrogram next to %s (asked from Telegram).", track)
+            return "💾 Saved next to %s" % name, self.picture_buttons(key, True)
+
+        try:
+            os.remove(saved)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            return "Couldn't delete it: %s" % error
+
+        self.log("Download Checker: deleted the spectrogram next to %s (asked from Telegram).", track)
+        return "🗑 Deleted it from next to %s" % name, self.picture_buttons(key, False)
 
     @staticmethod
     def album_title(album, fallback):
@@ -1500,9 +1885,15 @@ class Plugin(BasePlugin):
             self.log("Download Checker: couldn't tell Telegram Notify: %s", error)
 
     def answer_download_checker_button(self, value):
-        """A button from Telegram Notify: "f:<key>" finds another copy. Returns the answer."""
+        """A button from Telegram Notify: "f:<key>" finds another copy, "k:<key>" saves a
+        spectrogram next to its track and "x:<key>" deletes it again. Returns the answer,
+        or (answer, new buttons)."""
 
         kind, _sep, key = str(value).partition(":")
+
+        if kind in ("k", "x"):
+            return self.answer_picture_button(kind, key)
+
         record = self.state["rejected"].get(key)
 
         if kind != "f" or record is None:

@@ -331,6 +331,73 @@ class AlbumTest(unittest.TestCase):
         self.assertTrue(any(problem.startswith("Fake lossless: 3 of 3") for problem in album.problems),
                         album.problems)
 
+    def test_fake_tracks_get_spectrograms_next_to_them(self):
+        album = self.check(self.make_album(kinds=("mp128",) * 3), fake_spectrograms=True)
+        pictures = sorted(name for name in os.listdir(album.destination) if name.endswith(".png"))
+        self.assertEqual(pictures, ["track01 - spectrogram.png", "track02 - spectrogram.png",
+                                    "track03 - spectrogram.png"])
+
+        with open(os.path.join(album.destination, pictures[0]), "rb") as handle:
+            self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+
+        self.assertIn("Spectrograms of all 3 tracks saved next to them, with the cut-off marked", album.notes)
+
+    def test_no_spectrograms_for_real_albums_or_when_off(self):
+        album = self.check(self.make_album())
+        self.assertFalse([name for name in os.listdir(album.destination) if name.endswith(".png")])
+
+        album = self.check(self.make_album(name="fake", kinds=("mp128",) * 3), fake_spectrograms=False)
+        self.assertFalse([name for name in os.listdir(album.destination) if name.endswith(".png")])
+        self.assertFalse(any("Spectrogram" in note for note in album.notes))
+
+    def test_spectrograms_stay_with_files_that_arent_moved(self):
+        folder = self.make_album(kinds=("mp128", "real", "mp128"))
+        album = self.check(folder, move_rejected=False, fake_spectrograms=True)
+        self.assertIsNone(album.destination)
+        # Every track of a fake album, the real-looking one too
+        self.assertEqual(sorted(name for name in os.listdir(folder) if name.endswith(".png")),
+                         ["track01 - spectrogram.png", "track02 - spectrogram.png", "track03 - spectrogram.png"])
+
+    def test_picture_for_telegram_is_one_fake_track_and_not_saved(self):
+        pictures = os.path.join(self.root, "pictures")
+        album = self.check(self.make_album(kinds=("mp128", "real", "mp128")), _picture_folder=pictures)
+        self.assertTrue(album.rejected)
+        self.assertIn(os.path.basename(album.picture["track"]), ("track01.flac", "track03.flac"), "a fake one")
+        self.assertTrue(album.picture["track"].startswith(album.destination))
+        self.assertTrue(album.picture["label"].startswith("Cut-off 16"))
+        self.assertEqual(os.listdir(pictures), [os.path.basename(album.picture["path"])])
+        self.assertFalse([name for name in os.listdir(album.destination) if name.endswith(".png")],
+                         "nothing saved next to the tracks")
+
+    def test_picture_for_telegram_of_a_good_album(self):
+        album = self.check(self.make_album(), _picture_folder=os.path.join(self.root, "pictures"))
+        self.assertFalse(album.rejected)
+        self.assertEqual(album.picture["label"], "No sharp cut-off found")
+        self.assertTrue(os.path.exists(album.picture["path"]))
+
+    def test_no_picture_when_off(self):
+        folder = os.path.join(self.root, "pictures")
+        self.assertIsNone(self.check(self.make_album(), _picture_folder=folder, telegram_spectrogram=False).picture)
+        self.assertIsNone(self.check(self.make_album(name="b"), _picture_folder=folder, telegram=False).picture)
+        self.assertIsNone(dc.Checker(settings(self.root, _picture_folder=folder), None).check(
+            self.make_album(name="c")).picture, "no ffmpeg")
+
+    def test_labels(self):
+        self.assertEqual(dc.spectrogram_label(16500), "Cut-off 16.5 kHz  -  looks made from a 128 kbps (or lower) MP3/AAC")
+        self.assertEqual(dc.spectrogram_label(None), "No sharp cut-off found")
+        self.assertEqual(dc.Ffmpeg.filter_text("it's 50%: a\\b"), "its 50\\: a/b")
+
+    def test_picture_without_a_font_still_has_the_line(self):
+        folder = self.make_album(kinds=("mp128",))
+        track = os.path.join(folder, "track01.flac")
+        old, dc.Ffmpeg.font = dc.Ffmpeg.font, ""
+        try:
+            picture = os.path.join(self.root, "nofont.png")
+            self.assertIsNone(dc.Ffmpeg(FFMPEG).spectrogram(track, picture, cutoff=16500, label="x"))
+            self.assertTrue(os.path.getsize(picture) > 1000)
+        finally:
+            dc.Ffmpeg.font = old
+
     def test_flac_from_320_only_with_the_option(self):
         self.assertFalse(self.check(self.make_album(kinds=("mp320",) * 3)).rejected)
         self.assertTrue(self.check(self.make_album(name="again", kinds=("mp320",) * 3), check_320=True).rejected)
@@ -471,6 +538,65 @@ class FlowTest(unittest.TestCase):
                                "Renamed and moved to sorted/Burzum/1996 - Filosofem")
         self.assertIsNone(buttons)
 
+    def picture_album(self):
+        track = os.path.join(self.root, "sorted", "Album", "01 - Song.flac")
+        os.makedirs(os.path.dirname(track))
+        open(track, "w").close()
+        picture = os.path.join(self.root, "download_checker_spectrograms", "abc.png")
+        os.makedirs(os.path.dirname(picture))
+
+        with open(picture, "wb") as handle:
+            handle.write(b"\x89PNG picture")
+
+        album = dc.Album(os.path.join(self.root, "Album"))
+        album.audio = [{"path": track, "tags": {"artist": "Beherit", "album": "Unreleased"}, "probe": {}}]
+        album.picture = {"path": picture, "track": track, "label": "Cut-off 16.0 kHz  -  looks made from x"}
+        album.problems = ["Fake lossless"]
+        return album, track, picture
+
+    def test_spectrogram_sent_then_saved_and_deleted_from_telegram(self):
+        sent = []
+        self.telegram.send_photo = lambda path, caption, kind, buttons=None: sent.append(
+            (path, caption, kind, buttons)) or True
+        album, track, picture = self.picture_album()
+        self.plugin.finish_check(album.folder, ["anna"], [], album, None)
+
+        path, caption, kind, buttons = sent[0]
+        self.assertEqual((path, kind), (picture, "downloads"))
+        self.assertEqual(caption, "📊 Beherit - Unreleased\n01 - Song.flac\nCut-off 16.0 kHz  -  looks made from x")
+        self.assertEqual(buttons[0][0]["text"], "💾 Save next to the track")
+        self.assertTrue(self.telegram.told[0][0].startswith("❌ Rejected"), "the result text goes first")
+        saved = os.path.join(os.path.dirname(track), "01 - Song - spectrogram.png")
+        self.assertFalse(os.path.exists(saved))
+
+        answer, rows = self.plugin.answer_download_checker_button(buttons[0][0]["callback_data"][3:])
+        self.assertEqual(answer, "💾 Saved next to 01 - Song.flac")
+        with open(saved, "rb") as handle:
+            self.assertEqual(handle.read(), b"\x89PNG picture")
+        self.assertEqual(rows[0][0]["text"], "🗑 Delete it from next to the track")
+
+        answer, rows = self.plugin.answer_download_checker_button(rows[0][0]["callback_data"][3:])
+        self.assertEqual(answer, "🗑 Deleted it from next to 01 - Song.flac")
+        self.assertFalse(os.path.exists(saved))
+        self.assertTrue(os.path.exists(track) and os.path.exists(picture), "only the saved copy goes")
+        self.assertEqual(rows[0][0]["text"], "💾 Save next to the track")
+
+    def test_spectrogram_not_sent_without_telegram_notify(self):
+        album, _track, picture = self.picture_album()
+        self.plugin.finish_check(album.folder, ["anna"], [], album, None)     # no send_photo here
+        self.assertFalse(os.path.exists(picture), "the picture is cleared away")
+        self.assertEqual(self.plugin.state["pictures"], {})
+
+    def test_old_spectrograms_are_cleared(self):
+        self.telegram.send_photo = lambda path, caption, kind, buttons=None: True
+        album, _track, picture = self.picture_album()
+        self.plugin.finish_check(album.folder, ["anna"], [], album, None)
+        key = next(iter(self.plugin.state["pictures"]))
+        self.plugin.state["pictures"][key]["time"] -= 15 * 86400
+        self.plugin.save_state()
+        self.assertFalse(os.path.exists(picture))
+        self.assertIn("too old", self.plugin.answer_download_checker_button("k:" + key))
+
     def test_check_command(self):
         os.makedirs(os.path.join(self.root, "Some Album"))
         self.plugin.dc_command("check Some Album")
@@ -480,6 +606,78 @@ class FlowTest(unittest.TestCase):
         self.assertIn("there's no folder", self.plugin.logs[-1])
         self.plugin.dc_command("status")
         self.assertIn("ffmpeg not found", self.plugin.logs[-1])
+
+
+class SettingsWindowTest(unittest.TestCase):
+    """The settings window (one, shared by every plugin) opens bigger for this plugin."""
+
+    def setUp(self):
+        class Dialog:
+            def __init__(self):
+                self.plugin_id = None
+                self.default_width, self.default_height = 600, 425
+
+            def update_settings(self, plugin_id, plugin_settings=None):
+                self.plugin_id = plugin_id
+
+                if plugin_id == "anti-leecher-for-nicotine":       # Anti-Leecher sizes its own
+                    self.default_width, self.default_height = 900, 640
+
+        self.Dialog = Dialog
+        dc.sys.modules["pynicotine.gtkgui.dialogs.pluginsettings"] = types.SimpleNamespace(PluginSettings=Dialog)
+        self.addCleanup(dc.sys.modules.pop, "pynicotine.gtkgui.dialogs.pluginsettings", None)
+
+    def plugin(self, name="download-checker-for-nicotine"):
+        plugin = make_plugin()
+        plugin.internal_name = name
+        plugin.install_settings_size()
+        return plugin
+
+    def size(self, dialog):
+        return dialog.default_width, dialog.default_height
+
+    def test_own_settings_open_bigger(self):
+        self.plugin()
+        dialog = self.Dialog()
+        dialog.update_settings("download-checker-for-nicotine", {})
+        self.assertEqual(self.size(dialog), (900, 900))
+
+        dialog.update_settings("someone-elses-plugin", {})
+        self.assertEqual(self.size(dialog), (600, 425))
+
+        dialog.update_settings("anti-leecher-for-nicotine", {})
+        self.assertEqual(self.size(dialog), (900, 640), "Anti-Leecher's own size is left alone")
+
+    def test_plugins_with_the_same_size_dont_undo_each_other(self):
+        self.plugin()
+        self.plugin("another-of-these-plugins")         # wraps ours
+        dialog = self.Dialog()
+
+        for name in ("download-checker-for-nicotine", "another-of-these-plugins", "download-checker-for-nicotine"):
+            dialog.update_settings(name, {})
+            self.assertEqual(self.size(dialog), (900, 900), name)
+
+    def test_turned_off_in_any_order(self):
+        first = self.plugin()
+        second = self.plugin("another-of-these-plugins")
+        first.remove_settings_size()          # wrapped by the second: stays in, passes through
+        dialog = self.Dialog()
+        dialog.update_settings("download-checker-for-nicotine", {})
+        self.assertEqual(self.size(dialog), (600, 425))
+        dialog.update_settings("another-of-these-plugins", {})
+        self.assertEqual(self.size(dialog), (900, 900))
+
+        second.remove_settings_size()
+        dialog = self.Dialog()
+        dialog.update_settings("another-of-these-plugins", {})
+        self.assertEqual(self.size(dialog), (600, 425))
+        self.assertEqual(self.Dialog.plugin_window_sizes, {})
+
+    def test_installed_once(self):
+        plugin = self.plugin()
+        hook = plugin.size_hook
+        plugin.install_settings_size()
+        self.assertIs(plugin.size_hook, hook)
 
 
 if __name__ == "__main__":

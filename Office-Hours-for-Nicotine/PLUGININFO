@@ -1,4 +1,4 @@
-Version = "2026-12-14"
-Authors = ['Ryan']
+Version = "2026-12-16"
+Authors = ['BlavkEntropy1']
 Name = "Office Hours"
 Description = "Takes Nicotine+ off Soulseek during the hours you choose (e.g. weekdays 8:00 to 17:00) and brings it back afterwards. Connect during office hours, or send /online from Telegram Notify, and it stays online until they end."

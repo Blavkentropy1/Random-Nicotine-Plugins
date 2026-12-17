@@ -2,6 +2,8 @@
 
 Plugins for [Nicotine+](https://nicotine-plus.org/) that I use myself. **Supplied as is:** they work for me, but there's no support, no promise of updates, and no warranty. Read each plugin's README before turning it on, especially Download Checker, which moves and renames files.
 
+What's new: see [CHANGELOG.md](CHANGELOG.md).
+
 My anti-leech plugin has its own repo: [Anti-Leecher for Nicotine](https://github.com/Blavkentropy1/Anti-Leecher-for-Nicotine).
 
 ## The plugins

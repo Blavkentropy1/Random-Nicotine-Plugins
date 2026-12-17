@@ -62,9 +62,13 @@ class FakeDownloads:
         self.failed_users = {}
         self.default_folder = default_folder
         self.folders = []
+        self.files = []
 
     def enqueue_folder(self, user, folder):
         self.folders.append((user, folder))
+
+    def enqueue_download(self, user, virtual_path, folder_path=None, size=0, file_attributes=None):
+        self.files.append((user, virtual_path, size, file_attributes))
 
     def get_default_download_folder(self, user=None):
         return self.default_folder
@@ -374,7 +378,7 @@ def press(plugin, button, chat_id=42):
     plugin.handle_update({"callback_query": {"id": "q1", "data": button["callback_data"],
                                              "message": {"chat": {"id": chat_id}, "message_id": 100}}})
     answers = [params for method, params in plugin.sender.calls if method == "answerCallbackQuery"]
-    return answers[-1]["text"]
+    return answers[-1].get("text")
 
 
 class ReceiveTest(unittest.TestCase):
@@ -699,6 +703,116 @@ def answer_search(plugin, user, files, free=True):
     plugin.on_search_response(msg)
 
 
+class FileListTest(unittest.TestCase):
+    """📂 buttons on finds that aren't music: see the files, download single ones."""
+
+    def setUp(self):
+        self.plugin = make_plugin(chat_id="-1001")
+        self.plugin.core.search = FakeSearch(self.plugin)
+
+    def search(self, *responses):
+        command(self.plugin, "/search bible", chat_id=-1001, topic=5)
+
+        for user, files in responses:
+            answer_search(self.plugin, user, files)
+
+        self.plugin.sender.calls.clear()
+        for remote in self.plugin.remote_searches.values():
+            remote["send_at"] = 0
+        self.plugin.tick()
+        return self.plugin.sender.messages()[-1]
+
+    def books(self, count, folder="Books\\Bible"):
+        return [("%s\\Book %02d.pdf" % (folder, number), 2 * MB, {}) for number in range(count, 0, -1)]
+
+    def tap(self, button, message_id=100):
+        self.plugin.handle_update({"callback_query": {"id": "q", "data": button["callback_data"], "message": {
+            "chat": {"id": -1001}, "message_id": message_id, "is_topic_message": True, "message_thread_id": 5}}})
+        answers = [params for method, params in self.plugin.sender.calls if method == "answerCallbackQuery"]
+        return answers[-1].get("text")
+
+    def test_only_finds_that_arent_music_get_a_files_button(self):
+        message = self.search(("anna", self.books(3)), ("bob", album("Music\\Bible Songs")))
+        rows = message["reply_markup"]["inline_keyboard"]
+        self.assertEqual([button["text"] for button in rows[0]], ["⬇️ 1", "⬇️ 2"])
+        self.assertEqual([button["text"] for button in rows[1]], ["📂 2"], "the FLAC album has none")
+        self.assertIn("📂 shows the files in a folder", message["text"])
+
+    def test_music_only_looks_as_before(self):
+        message = self.search(("bob", album("Music\\Bible Songs")))
+        self.assertEqual(len(message["reply_markup"]["inline_keyboard"]), 1)
+        self.assertNotIn("📂", message["text"])
+
+    def test_files_and_single_downloads(self):
+        message = self.search(("anna", self.books(3)))
+        self.plugin.sender.calls.clear()
+        self.assertIsNone(self.tap(message["reply_markup"]["inline_keyboard"][1][0]))
+
+        files = self.plugin.sender.messages()[-1]
+        self.assertEqual(files["message_thread_id"], 5, "in the topic it was asked in")
+        self.assertEqual(files["text"], "📂 anna: Bible\n3 files, 6.0 MB, free slot\n"
+                         "1. Book 01.pdf · 2.0 MB\n2. Book 02.pdf · 2.0 MB\n3. Book 03.pdf · 2.0 MB\n"
+                         "Tap a number to download that file.")
+        rows = files["reply_markup"]["inline_keyboard"]
+        self.assertEqual([button["text"] for button in rows[0]], ["⬇️ 1", "⬇️ 2", "⬇️ 3"])
+        self.assertEqual(rows[-1][0]["text"], "⬇️ All (the whole folder)")
+
+        self.assertEqual(self.tap(rows[0][1], message_id=101), "⬇️ Downloading Book 02.pdf from anna.")
+        self.assertEqual(self.plugin.core.downloads.files, [("anna", "Books\\Bible\\Book 02.pdf", 2 * MB, {})])
+        self.assertEqual(self.plugin.core.downloads.folders, [])
+
+        edit = [params for method, params in self.plugin.sender.calls if method == "editMessageText"][-1]
+        self.assertEqual(edit["message_id"], 101)
+        self.assertIn("2. Book 02.pdf · 2.0 MB · ⬇️", edit["text"])
+
+        self.assertEqual(self.tap(rows[0][1], message_id=101), "Already downloading Book 02.pdf from anna.")
+        self.assertEqual(len(self.plugin.core.downloads.files), 1)
+
+        self.assertEqual(self.tap(rows[-1][0], message_id=101), "⬇️ Downloading Bible from anna.")
+        self.assertEqual(self.plugin.core.downloads.folders, [("anna", "Books\\Bible")])
+
+    def test_long_lists_have_pages(self):
+        message = self.search(("anna", self.books(23)))
+        self.tap(message["reply_markup"]["inline_keyboard"][1][0])
+        files = self.plugin.sender.messages()[-1]
+        self.assertIn("Files 1 to 10 of 23:", files["text"])
+        rows = files["reply_markup"]["inline_keyboard"]
+        self.assertEqual([len(row) for row in rows], [5, 5, 1, 1], "two rows of numbers, Next, All")
+        self.assertEqual(rows[2][0]["text"], "Next ▶")
+
+        self.tap(rows[2][0], message_id=101)
+        edit = [params for method, params in self.plugin.sender.calls if method == "editMessageText"][-1]
+        self.assertIn("Files 11 to 20 of 23:", edit["text"])
+        self.assertIn("11. Book 11.pdf", edit["text"])
+
+        # Downloading from page 2 keeps page 2 open
+        self.tap(edit["reply_markup"]["inline_keyboard"][0][0], message_id=101)
+        self.assertEqual(self.plugin.core.downloads.files[0][1], "Books\\Bible\\Book 11.pdf")
+        edit = [params for method, params in self.plugin.sender.calls if method == "editMessageText"][-1]
+        self.assertIn("Files 11 to 20 of 23:", edit["text"])
+
+    def test_next_page_of_results_keeps_the_files_buttons(self):
+        self.plugin.settings["wishlist_matches"] = 1
+        message = self.search(("anna", self.books(3)), ("bob", self.books(2, "Books\\Other")))
+        next_button = message["reply_markup"]["inline_keyboard"][-1][0]
+        self.tap(next_button)
+        edit = [params for method, params in self.plugin.sender.calls if method == "editMessageText"][-1]
+        self.assertEqual(edit["reply_markup"]["inline_keyboard"][1][0]["text"], "📂 2")
+
+    def test_off_in_settings(self):
+        self.plugin.settings["file_buttons"] = False
+        message = self.search(("anna", self.books(3)))
+        self.assertEqual(len(message["reply_markup"]["inline_keyboard"]), 1)
+        self.assertEqual(self.plugin.database.get_offer_files(
+            message["reply_markup"]["inline_keyboard"][0][0]["callback_data"][3:]), [])
+
+    def test_old_lists_go_with_their_finds(self):
+        message = self.search(("anna", self.books(3)))
+        self.plugin.database.delete_old_offers(time.time() + 1)
+        self.assertIn("too old", self.tap(message["reply_markup"]["inline_keyboard"][1][0]))
+        self.assertEqual(self.plugin.database.connection.execute("SELECT COUNT(*) FROM offer_files").fetchone()[0], 0)
+
+
 class SearchCommandTest(unittest.TestCase):
 
     def setUp(self):
@@ -958,6 +1072,65 @@ class RemoteDownloadTest(unittest.TestCase):
                                           "reply_to_message": {"message_id": 100}}})
         self.assertEqual(texts(plugin)[-1], "There's no result 7 in that message.")
 
+    def big_find(self, plugin, files=106):
+        """A wishlist message with one find of this many files; returns its download button."""
+
+        search_response(plugin, "boxset", album("Share\\Discography", count=files))
+        run_timers(plugin)
+        return plugin.sender.messages()[-1]["reply_markup"]["inline_keyboard"][0][0]
+
+    def question(self, plugin):
+        message = plugin.sender.messages()[-1]
+        return message["text"], message["reply_markup"]["inline_keyboard"][0]
+
+    def test_big_folder_asks_first(self):
+        plugin = make_plugin()
+        press(plugin, self.big_find(plugin))
+        self.assertEqual(plugin.core.downloads.folders, [], "nothing starts before you say yes")
+
+        text, buttons = self.question(plugin)
+        self.assertTrue(text.startswith("⚠️ Download all 106 files of Discography from boxset?"))
+        self.assertEqual([button["text"] for button in buttons], ["⬇️ Download all 106", "✖️ Cancel"])
+
+        self.assertEqual(press(plugin, buttons[0]), "⬇️ Downloading Discography from boxset.")
+        self.assertEqual(plugin.core.downloads.folders, [("boxset", "Share\\Discography")])
+
+        # The question loses its buttons and shows the answer
+        edit = [params for method, params in plugin.sender.calls if method == "editMessageText"][-1]
+        self.assertEqual(edit["text"], "⬇️ Downloading Discography from boxset.")
+        self.assertNotIn("reply_markup", edit)
+
+        # Tapping Download all again doesn't download twice
+        self.assertEqual(press(plugin, buttons[0]), "Already downloading Discography from boxset.")
+        self.assertEqual(len(plugin.core.downloads.folders), 1)
+
+    def test_cancel(self):
+        plugin = make_plugin()
+        press(plugin, self.big_find(plugin))
+        _text, buttons = self.question(plugin)
+        self.assertEqual(press(plugin, buttons[1]), "✖️ Not downloading Discography from boxset.")
+        self.assertEqual(plugin.core.downloads.folders, [])
+
+    def test_reply_with_a_number_asks_too(self):
+        plugin = make_plugin()
+        self.big_find(plugin)
+        plugin.handle_update({"message": {"message_id": 101, "chat": {"id": 42, "type": "private"}, "text": "1",
+                                          "reply_to_message": {"message_id": 100}}})
+        self.assertEqual(plugin.core.downloads.folders, [])
+        text, _buttons = self.question(plugin)
+        self.assertTrue(text.startswith("⚠️ Download all 106 files"))
+
+    def test_small_folders_and_zero_dont_ask(self):
+        plugin = make_plugin()
+        self.assertIn("Downloading", press(plugin, self.big_find(plugin, files=49)))
+
+        plugin = make_plugin(confirm_files=0)
+        self.assertIn("Downloading", press(plugin, self.big_find(plugin)))
+
+        plugin = make_plugin(confirm_files=106)
+        press(plugin, self.big_find(plugin))
+        self.assertEqual(plugin.core.downloads.folders, [], "this many or more asks")
+
     def test_works_after_a_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "telegram_notify.db")
@@ -972,6 +1145,383 @@ class RemoteDownloadTest(unittest.TestCase):
             plugin2.database.close()
 
         self.assertEqual(plugin2.core.downloads.folders, [("first", "Share\\Album 0")])
+
+
+class LargeFolderTest(unittest.TestCase):
+    """Nicotine+'s own "Download 106 files?" window, for folders started from Telegram."""
+
+    def setUp(self):
+        self.plugin = make_plugin()
+        self.shown = []        # Nicotine+'s window
+        self.downloaded = []
+        self.old_events = tn.events
+
+        def window(*args):
+            self.shown.append(args[:3])
+
+        window.__module__ = "pynicotine.gtkgui.downloads"      # Nicotine+'s own
+        tn.events = types.SimpleNamespace(
+            invoke_main_thread=self.old_events.invoke_main_thread,
+            _callbacks={"download-large-folder": [window]})
+        self.window = tn.events._callbacks["download-large-folder"][0]
+        self.plugin.hook_large_folders()
+
+    def tearDown(self):
+        tn.events = self.old_events
+
+    def nicotine_asks(self, user, folder, files):
+        """What Nicotine+ does when a folder's contents arrive and it has over 100 files."""
+
+        for callback in list(tn.events._callbacks["download-large-folder"]):
+            callback(user, folder, files, lambda *args: self.downloaded.append(args), ("msg", False))
+
+    def tap(self, user, files):
+        search_response(self.plugin, user, album("Share\\Box", count=files))
+        run_timers(self.plugin)
+        return press(self.plugin, self.plugin.sender.messages()[-1]["reply_markup"]["inline_keyboard"][0][0])
+
+    def test_confirmed_in_telegram_downloads_without_the_window(self):
+        self.tap("anna", 106)
+        press(self.plugin, self.plugin.sender.messages()[-1]["reply_markup"]["inline_keyboard"][0][0])
+        self.nicotine_asks("anna", "Share\\Box", 106)
+        self.assertEqual(self.downloaded, [("msg", False)])
+        self.assertEqual(self.shown, [], "no window waiting in Nicotine+")
+
+    def test_bigger_than_the_find_asks_in_telegram(self):
+        # The find counted 12 FLAC files, the folder also has scans
+        self.assertEqual(self.tap("anna", 12), "⬇️ Downloading Box from anna.")
+        self.nicotine_asks("anna", "Share\\Box", 112)
+        self.assertEqual(self.downloaded, [])
+        self.assertEqual(self.shown, [])
+
+        message = self.plugin.sender.messages()[-1]
+        self.assertEqual(message["text"], "⚠️ Download all 112 files of Box from anna?\n"
+                         "(the find showed 12 of them, the folder has more, e.g. covers or scans)")
+
+        # Yes: Nicotine+ is asked for the folder again, and this time it downloads
+        self.assertEqual(press(self.plugin, message["reply_markup"]["inline_keyboard"][0][0]),
+                         "⬇️ Downloading Box from anna.")
+        self.nicotine_asks("anna", "Share\\Box", 112)
+        self.assertEqual(self.downloaded, [("msg", False)])
+        self.assertEqual(self.shown, [])
+
+    def test_never_ask_downloads_straight_away(self):
+        self.plugin.settings["confirm_files"] = 0
+        self.tap("anna", 12)
+        self.nicotine_asks("anna", "Share\\Box", 112)
+        self.assertEqual(self.downloaded, [("msg", False)])
+
+    def test_downloads_from_nicotine_still_get_its_window(self):
+        self.nicotine_asks("bob", "Share\\Other", 300)
+        self.assertEqual(self.shown, [("bob", "Share\\Other", 300)])
+        self.assertEqual(self.downloaded, [])
+
+    def test_turning_off_puts_the_window_back(self):
+        self.plugin.hook_large_folders()        # twice does nothing
+        self.assertEqual(len(tn.events._callbacks["download-large-folder"]), 2)
+
+        self.plugin.unhook_large_folders()
+        self.assertEqual(tn.events._callbacks["download-large-folder"], [self.window])
+
+    def test_forgotten_after_an_hour(self):
+        self.tap("anna", 12)
+        for started in self.plugin.telegram_folders.values():
+            started["time"] -= 3601
+        self.plugin.tick()
+        self.assertEqual(self.plugin.telegram_folders, {})
+
+
+class SearchFileTypeTest(unittest.TestCase):
+
+    def setUp(self):
+        set_search_filters(["", "", "", ">=320", False, "", "flac", ""])
+        self.plugin = make_plugin(chat_id="-1001")
+        self.plugin.core.search = FakeSearch(self.plugin)
+
+    def tearDown(self):
+        clear_search_filters()
+
+    def search(self, text):
+        answer = command(self.plugin, text, chat_id=-1001, topic=5)["text"]
+        answer_search(self.plugin, "anna", album("Books\\Bible", "pdf", count=2) + album("Books\\Bible EPUB", "epub")
+                      + album("Music\\Bible Songs", bitrate=1000))
+        self.plugin.sender.calls.clear()
+        for remote in self.plugin.remote_searches.values():
+            remote["send_at"] = 0
+        self.plugin.tick()
+        return answer, texts(self.plugin)[0]
+
+    def test_file_type_instead_of_the_default(self):
+        answer, results = self.search("/search bible __pdf")
+        self.assertEqual(answer, "🔎 Searching for \"bible\" (pdf only). Results in about 45 seconds.")
+        self.assertEqual(self.plugin.core.search.done[-1][0], "bible", "__pdf isn't sent to Soulseek")
+        self.assertTrue(results.startswith("🔎 Search: bible (pdf only)\n1 result from 1 user."))
+        self.assertIn("Bible (2 files", results)
+
+    def test_several_types_and_no_filters(self):
+        _answer, results = self.search("/search bible __pdf __epub")
+        self.assertIn("2 results", results)
+
+        self.plugin.last_remote_search = 0
+        _answer, results = self.search("/search bible __all")
+        self.assertTrue(results.startswith("🔎 Search: bible (no filters)\n3 results"))
+
+    def test_default_filter_without_it(self):
+        _answer, results = self.search("/search bible")
+        self.assertTrue(results.startswith("🔎 Search: bible\n1 result"))
+        self.assertIn("Bible Songs", results)
+
+    def test_the_tab_in_nicotine_gets_the_same_file_types(self):
+        class Box:
+            def __init__(self, text):
+                self.text = text
+
+            def set_text(self, text):
+                self.text = text
+
+        class Page:
+            FILTERS_EMPTY = {"filtertype": (None, "")}
+
+            def __init__(self):
+                self.filter_file_type_combobox = Box("flac")      # your default filter
+                self.filter_bitrate_combobox = Box(">=320")
+                self.refiltered = 0
+                self.emptied = False
+
+            def on_refilter(self):
+                self.refiltered += 1
+
+            def set_filters(self, filters):
+                self.emptied = filters is self.FILTERS_EMPTY
+
+        class Searches:                     # Nicotine+'s search tabs
+            def __init__(self):
+                self.pages = {}
+
+            def add_search(self, token, *_args):
+                self.pages[token] = Page()
+
+        tabs = Searches()
+        search = self.plugin.core.search
+        real_do_search = search.do_search
+
+        def do_search(term, mode, switch_page=True):
+            real_do_search(term, mode, switch_page)
+            for callback in tn.events._callbacks["add-search"]:
+                callback(search.token)
+
+        search.do_search = do_search
+        old_events = tn.events
+        tn.events = types.SimpleNamespace(**vars(old_events))
+        tn.events._callbacks = {"add-search": [tabs.add_search]}
+        self.addCleanup(setattr, tn, "events", old_events)
+
+        command(self.plugin, "/search bible __pdf __epub", chat_id=-1001)
+        page = tabs.pages[search.token]
+        self.assertEqual(page.filter_file_type_combobox.text, "pdf epub")
+        self.assertEqual(page.filter_bitrate_combobox.text, "")
+        self.assertEqual(page.refiltered, 1)
+
+        self.plugin.last_remote_search = 0
+        command(self.plugin, "/search bible", chat_id=-1001)
+        self.assertEqual(tabs.pages[search.token].filter_file_type_combobox.text, "flac", "default stays")
+
+        self.plugin.last_remote_search = 0
+        command(self.plugin, "/search bible __all", chat_id=-1001)
+        self.assertTrue(tabs.pages[search.token].emptied)
+        self.assertFalse(any("couldn't" in line for line in self.plugin.logs))
+
+    def test_only_a_file_type_is_not_a_search(self):
+        self.assertIn("What should I search for?", command(self.plugin, "/search __pdf", chat_id=-1001)["text"])
+
+
+class ResultPagesTest(unittest.TestCase):
+    """Next and Previous under search and wishlist messages."""
+
+    def setUp(self):
+        self.plugin = make_plugin()
+        # Seven results, best first: more files rank higher
+        for number in range(7):
+            search_response(self.plugin, "user%d" % number, album("Share\\Album %d" % number, count=20 - number))
+
+        run_timers(self.plugin)
+        self.message = self.plugin.sender.messages()[-1]
+        self.text = self.message["text"]
+
+    def turn(self, button, chat_id=42, text=None):
+        """Tap a Next or Previous button on message 100; returns the edited message."""
+
+        self.plugin.sender.calls.clear()
+        self.plugin.handle_update({"callback_query": {"id": "q", "data": button["callback_data"], "message": {
+            "chat": {"id": chat_id}, "message_id": 100, "text": self.text if text is None else text}}})
+        edits = [params for method, params in self.plugin.sender.calls if method == "editMessageText"]
+
+        if edits:
+            self.text = edits[-1]["text"]
+            return edits[-1]
+
+        return [params for method, params in self.plugin.sender.calls if method == "answerCallbackQuery"][-1]
+
+    @staticmethod
+    def labels(message):
+        return [[button["text"] for button in row] for row in message["reply_markup"]["inline_keyboard"]]
+
+    def test_first_page_has_a_next_button(self):
+        self.assertTrue(self.text.startswith(
+            "🔎 Wishlist find: artist album\n7 new results from 7 users. Best:\n1. user0: Album 0 (20 files"))
+        self.assertNotIn("4. ", self.text)
+        self.assertEqual(self.labels(self.message), [["⬇️ 1", "⬇️ 2", "⬇️ 3"], ["Next 3 ▶"]])
+
+    def test_next_and_previous(self):
+        second = self.turn(self.message["reply_markup"]["inline_keyboard"][1][0])
+        self.assertEqual(second["message_id"], 100, "the same message changes")
+        self.assertTrue(second["text"].startswith(
+            "🔎 Wishlist find: artist album\n7 new results from 7 users. Best 4 to 6 of 7:\n4. user3: Album 3"))
+        self.assertIn("6. user5: Album 5", second["text"])
+        self.assertNotIn("3. ", second["text"])
+        self.assertEqual(self.labels(second), [["⬇️ 4", "⬇️ 5", "⬇️ 6"], ["◀ Previous", "Next 1 ▶"]])
+
+        last = self.turn(second["reply_markup"]["inline_keyboard"][1][1])
+        self.assertIn("Best 7 to 7 of 7:\n7. user6: Album 6", last["text"])
+        self.assertEqual(self.labels(last), [["⬇️ 7"], ["◀ Previous"]])
+
+        # Its download button gets the right folder
+        press(self.plugin, last["reply_markup"]["inline_keyboard"][0][0])
+        self.assertEqual(self.plugin.core.downloads.folders, [("user6", "Share\\Album 6")])
+
+        back = self.turn(last["reply_markup"]["inline_keyboard"][1][0])
+        self.assertIn("7 new results from 7 users. Best 4 to 6 of 7:", back["text"])
+        first = self.turn(back["reply_markup"]["inline_keyboard"][1][0])
+        self.assertEqual(first["text"], self.message["text"])
+        self.assertEqual(self.labels(first), self.labels(self.message))
+
+    def test_downloads_show_on_every_page(self):
+        press(self.plugin, self.message["reply_markup"]["inline_keyboard"][0][1])
+        second = self.turn(self.message["reply_markup"]["inline_keyboard"][1][0])
+        first = self.turn(second["reply_markup"]["inline_keyboard"][1][0])
+        self.assertIn("2. user1: Album 1 (19 files, FLAC, 570.0 MB, free slot) · ⬇️ downloading", first["text"])
+
+    def test_reply_with_a_number_from_any_page(self):
+        self.plugin.handle_update({"message": {"message_id": 101, "chat": {"id": 42, "type": "private"},
+                                               "text": "5", "reply_to_message": {"message_id": 100}}})
+        self.assertEqual(self.plugin.core.downloads.folders, [("user4", "Share\\Album 4")])
+
+    def test_page_size_follows_the_setting(self):
+        self.plugin.settings["wishlist_matches"] = 5
+        second = self.turn({"callback_data": "rp:1"})
+        self.assertIn("Best 6 to 7 of 7:", second["text"])
+        self.assertEqual(self.labels(second), [["⬇️ 6", "⬇️ 7"], ["◀ Previous"]])
+
+    def test_without_download_buttons(self):
+        self.plugin.settings["remote_downloads"] = False
+        second = self.turn({"callback_data": "rp:1"})
+        self.assertEqual(self.labels(second), [["◀ Previous", "Next 1 ▶"]])
+        self.assertNotIn("Tap a number", second["text"])
+
+    def test_old_and_other_chats(self):
+        self.plugin.database.delete_old_offers(time.time() + 1)
+        self.assertEqual(self.turn({"callback_data": "rp:1"})["text"], "Those results are too old. Search again.")
+        self.assertEqual(self.turn({"callback_data": "rp:1"}, chat_id=666)["text"], "This button isn't for this chat.")
+
+    def test_odd_pages_are_kept_in_range(self):
+        self.assertIn("Best 7 to 7 of 7:", self.turn({"callback_data": "rp:99"})["text"])
+        self.assertIn("Best:", self.turn({"callback_data": "rp:x"})["text"])
+
+    def test_latest_finds_are_from_the_first_page(self):
+        message = command(self.plugin, "/wishlist")
+        self.assertEqual(message["text"].count("from user"), 3)
+        self.assertNotIn("user3", message["text"])
+
+    def test_results_kept_are_limited(self):
+        plugin = make_plugin()
+        for number in range(40):
+            search_response(plugin, "user%d" % number, album("Share\\Album %d" % number))
+
+        run_timers(plugin)
+        self.assertIn("40 new results from 40 users. Best:", texts(plugin)[-1])
+        self.assertEqual(len(plugin.database.get_message_offers("42", 100)), plugin.MAX_RESULTS)
+
+    def test_one_page_has_no_next(self):
+        plugin = make_plugin()
+        offer_message(plugin, "first", "second")
+        self.assertEqual(len(plugin.sender.messages()[-1]["reply_markup"]["inline_keyboard"]), 1)
+
+
+class PhotoTest(unittest.TestCase):
+    """Pictures from other plugins (Download Checker's spectrograms)."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.picture = os.path.join(self.folder, "spec.png")
+
+        with open(self.picture, "wb") as handle:
+            handle.write(b"\x89PNG\r\n\x1a\nfake picture")
+
+        self.plugin = make_plugin(downloads_topic="7")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def test_sent_as_a_photo_to_the_downloads_topic(self):
+        buttons = [[{"text": "💾 Save next to the file", "callback_data": "dc:k:abc"}]]
+        self.assertTrue(self.plugin.send_photo(self.picture, "📊 Album · 01.flac", buttons=buttons))
+        method, params = self.plugin.sender.calls[-1]
+        self.assertEqual(method, "sendPhoto")
+        self.assertEqual(params["_photo"], self.picture)
+        self.assertEqual(params["caption"], "📊 Album · 01.flac")
+        self.assertEqual(params["message_thread_id"], 7)
+        self.assertEqual(params["reply_markup"], {"inline_keyboard": buttons})
+
+    def test_missing_picture_or_no_telegram(self):
+        self.assertFalse(self.plugin.send_photo(os.path.join(self.folder, "gone.png"), "x"))
+        self.plugin.settings["chat_id"] = ""
+        self.assertFalse(self.plugin.send_photo(self.picture, "x"))
+        self.assertEqual(self.plugin.sender.calls, [])
+
+    def test_uploaded_as_a_form(self):
+        data, content_type = tn.TelegramApi.form({"chat_id": "42", "caption": "Cut-off 16.2 kHz",
+                                                  "reply_markup": {"inline_keyboard": []}, "_photo": self.picture})
+        boundary = content_type.split("boundary=")[1]
+        self.assertTrue(content_type.startswith("multipart/form-data; boundary="))
+        self.assertIn(b'name="chat_id"\r\n\r\n42\r\n', data)
+        self.assertIn(b'name="caption"\r\n\r\nCut-off 16.2 kHz\r\n', data)
+        self.assertIn(b'name="reply_markup"\r\n\r\n{"inline_keyboard": []}\r\n', data)
+        self.assertIn(b'name="photo"; filename="spec.png"\r\nContent-Type: image/png\r\n\r\n\x89PNG', data)
+        self.assertTrue(data.endswith(("--%s--\r\n" % boundary).encode()))
+        self.assertNotIn(b"_photo", data)
+
+    def test_waits_for_the_end_of_quiet_hours(self):
+        self.plugin.is_quiet = lambda now=None: True
+        self.plugin.send_photo(self.picture, "📊 Album")
+        self.assertEqual(self.plugin.sender.calls, [])
+        self.plugin.is_quiet = lambda now=None: False
+        self.plugin.tick()
+        methods = [method for method, _params in self.plugin.sender.calls]
+        self.assertEqual(methods[-1], "sendPhoto")
+        self.assertTrue(self.plugin.sender.calls[-1][1]["disable_notification"])
+
+    def test_buttons_on_a_photo_change_its_caption_and_buttons(self):
+        answered = []
+        new_rows = [[{"text": "🗑 Delete it", "callback_data": "dc:x:abc"}]]
+        checker = types.SimpleNamespace(answer_download_checker_button=lambda value: answered.append(value) or (
+            "💾 Saved next to 01.flac", new_rows))
+        self.plugin.core.pluginhandler = types.SimpleNamespace(enabled_plugins={"checker": checker})
+        self.plugin.handle_update({"callback_query": {"id": "q", "data": "dc:k:abc", "message": {
+            "chat": {"id": 42}, "message_id": 100, "photo": [{}], "caption": "📊 Album · 01.flac\nCut-off 16.2 kHz"}}})
+
+        self.assertEqual(answered, ["k:abc"])
+        edit = [params for method, params in self.plugin.sender.calls if method == "editMessageCaption"][-1]
+        self.assertEqual(edit["caption"], "📊 Album · 01.flac\nCut-off 16.2 kHz\n\n💾 Saved next to 01.flac")
+        self.assertEqual(edit["reply_markup"], {"inline_keyboard": new_rows})
+        answer = [params for method, params in self.plugin.sender.calls if method == "answerCallbackQuery"][-1]
+        self.assertEqual(answer["text"], "💾 Saved next to 01.flac")
+
+        # Pressed again later: the old answer is replaced, not piled up
+        self.plugin.handle_update({"callback_query": {"id": "q", "data": "dc:x:abc", "message": {
+            "chat": {"id": 42}, "message_id": 100, "photo": [{}], "caption": edit["caption"]}}})
+        edit = [params for method, params in self.plugin.sender.calls if method == "editMessageCaption"][-1]
+        self.assertEqual(edit["caption"], "📊 Album · 01.flac\nCut-off 16.2 kHz\n\n💾 Saved next to 01.flac")
 
 
 def telegram_message(text, chat_id, chat_type="private", topic=None, **chat):
@@ -1346,7 +1896,7 @@ class SettingsHookTest(unittest.TestCase):
         dialog = self.Dialog(None)
         dialog.default_width, dialog.default_height = 600, 425
         dialog.update_settings("telegram-notify-for-nicotine")
-        self.assertEqual((dialog.default_width, dialog.default_height), (760, 800))
+        self.assertEqual((dialog.default_width, dialog.default_height), (900, 900))
 
         # Other plugins go back to Nicotine+'s size
         dialog.update_settings("some-other-plugin")
@@ -1362,8 +1912,10 @@ class SettingsHookTest(unittest.TestCase):
     def test_size_hook_removed(self):
         original = self.Dialog.update_settings
         self.plugin.install_settings_button()
+        self.assertEqual(self.Dialog.plugin_window_sizes["telegram-notify-for-nicotine"], (900, 900))
         self.plugin.remove_settings_button()
         self.assertIs(self.Dialog.update_settings, original)
+        self.assertNotIn("telegram-notify-for-nicotine", self.Dialog.plugin_window_sizes)
 
     def test_installed_once(self):
         self.plugin.install_settings_button()

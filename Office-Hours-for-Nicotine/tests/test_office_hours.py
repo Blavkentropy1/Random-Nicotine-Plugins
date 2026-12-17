@@ -339,5 +339,77 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(plugin.schedule_text(), "Mon, Thu, 08:00 to 17:00")
 
 
+class SettingsWindowTest(unittest.TestCase):
+    """The settings window (one, shared by every plugin) opens bigger for this plugin."""
+
+    def setUp(self):
+        class Dialog:
+            def __init__(self):
+                self.plugin_id = None
+                self.default_width, self.default_height = 600, 425
+
+            def update_settings(self, plugin_id, plugin_settings=None):
+                self.plugin_id = plugin_id
+
+                if plugin_id == "anti-leecher-for-nicotine":       # Anti-Leecher sizes its own
+                    self.default_width, self.default_height = 900, 640
+
+        self.Dialog = Dialog
+        oh.sys.modules["pynicotine.gtkgui.dialogs.pluginsettings"] = types.SimpleNamespace(PluginSettings=Dialog)
+        self.addCleanup(oh.sys.modules.pop, "pynicotine.gtkgui.dialogs.pluginsettings", None)
+
+    def plugin(self, name="office-hours-for-nicotine"):
+        plugin = make_plugin()
+        plugin.internal_name = name
+        plugin.install_settings_size()
+        return plugin
+
+    def size(self, dialog):
+        return dialog.default_width, dialog.default_height
+
+    def test_own_settings_open_bigger(self):
+        self.plugin()
+        dialog = self.Dialog()
+        dialog.update_settings("office-hours-for-nicotine", {})
+        self.assertEqual(self.size(dialog), (900, 900))
+
+        dialog.update_settings("someone-elses-plugin", {})
+        self.assertEqual(self.size(dialog), (600, 425))
+
+        dialog.update_settings("anti-leecher-for-nicotine", {})
+        self.assertEqual(self.size(dialog), (900, 640), "Anti-Leecher's own size is left alone")
+
+    def test_plugins_with_the_same_size_dont_undo_each_other(self):
+        self.plugin()
+        self.plugin("another-of-these-plugins")         # wraps ours
+        dialog = self.Dialog()
+
+        for name in ("office-hours-for-nicotine", "another-of-these-plugins", "office-hours-for-nicotine"):
+            dialog.update_settings(name, {})
+            self.assertEqual(self.size(dialog), (900, 900), name)
+
+    def test_turned_off_in_any_order(self):
+        first = self.plugin()
+        second = self.plugin("another-of-these-plugins")
+        first.remove_settings_size()          # wrapped by the second: stays in, passes through
+        dialog = self.Dialog()
+        dialog.update_settings("office-hours-for-nicotine", {})
+        self.assertEqual(self.size(dialog), (600, 425))
+        dialog.update_settings("another-of-these-plugins", {})
+        self.assertEqual(self.size(dialog), (900, 900))
+
+        second.remove_settings_size()
+        dialog = self.Dialog()
+        dialog.update_settings("another-of-these-plugins", {})
+        self.assertEqual(self.size(dialog), (600, 425))
+        self.assertEqual(self.Dialog.plugin_window_sizes, {})
+
+    def test_installed_once(self):
+        plugin = self.plugin()
+        hook = plugin.size_hook
+        plugin.install_settings_size()
+        self.assertIs(plugin.size_hook, hook)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

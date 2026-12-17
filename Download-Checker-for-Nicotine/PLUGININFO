@@ -1,4 +1,4 @@
-Version = "2026-12-15"
-Authors = ['Ryan']
+Version = "2026-12-16"
+Authors = ['BlavkEntropy1']
 Name = "Download Checker"
 Description = "Checks every album you download: fake FLACs made from MP3s, broken or cut-off files and missing tracks. Good albums are renamed from their tags (Artist/Year - Album/01 - Title) and moved to a folder you choose; rejected ones go to a Rejected folder, and Telegram Notify tells you why, with a button to find another copy with Better Wishlist."

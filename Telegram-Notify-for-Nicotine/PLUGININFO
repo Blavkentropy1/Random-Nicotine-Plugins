@@ -1,4 +1,4 @@
-Version = "2026-12-15"
-Authors = ['Ryan']
+Version = "2026-12-17"
+Authors = ['BlavkEntropy1']
 Name = "Telegram Notify"
 Description = "Sends you a Telegram message when downloads finish or fail, and when a wishlist search finds something new, with buttons to download it from your phone. Works in a private chat or a group with topics."

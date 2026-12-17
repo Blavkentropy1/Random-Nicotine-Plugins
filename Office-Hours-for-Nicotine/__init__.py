@@ -7,6 +7,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import datetime
+import sys
 
 from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
@@ -30,15 +31,55 @@ def parse_time(value):
     return hours * 60 + minutes if 0 <= hours < 24 and 0 <= minutes < 60 else None
 
 
+# Settings window size #
+#
+# Nicotine+ shows every plugin's settings in one window, 600 x 425. BlavkEntropy1's plugins
+# open theirs bigger: each puts its size in PluginSettings.plugin_window_sizes and wraps the
+# method that fills the window in, and every wrapper sets the size the same way. So it doesn't
+# matter which plugin wraps which, or which is turned off first.
+
+NICOTINE_SETTINGS_SIZE = (600, 425)
+
+
+def settings_window_sizes(dialog_class):
+    sizes = dialog_class.__dict__.get("plugin_window_sizes")
+
+    if sizes is None:
+        sizes = {}
+        dialog_class.plugin_window_sizes = sizes
+
+    return sizes
+
+
+def size_settings_window(dialog):
+    """Size the settings window for the plugin it's opening, once it's filled in."""
+
+    sizes = getattr(type(dialog), "plugin_window_sizes", None) or {}
+    size = sizes.get(getattr(dialog, "plugin_id", None))
+    current = (getattr(dialog, "default_width", None), getattr(dialog, "default_height", None))
+
+    if size:
+        dialog.default_width, dialog.default_height = size
+        dialog.plugin_window_size = tuple(size)
+
+    elif current == getattr(dialog, "plugin_window_size", None):
+        # A plugin that chose no size: back to Nicotine+'s (a size Anti-Leecher set is left alone)
+        dialog.default_width, dialog.default_height = NICOTINE_SETTINGS_SIZE
+        dialog.plugin_window_size = None
+
+
 class Plugin(BasePlugin):
 
     CHECK_SECONDS = 20
+    SETTINGS_WIDTH = 900
+    SETTINGS_HEIGHT = 900
     GO_OFFLINE = "Go offline (disconnect from Soulseek)"
     GO_AWAY = "Stay online, but show me as Away"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+        self.size_hook = None
         self.settings = {
             "offline_from": "08:00",
             "online_at": "17:00",
@@ -103,9 +144,67 @@ class Plugin(BasePlugin):
             events.cancel_scheduled(self.timer_id)
             self.timer_id = None
 
+        self.remove_settings_size()
+
         if self.took_offline and self.login_status() != ONLINE:
             self.log("Office Hours: turned off. Nicotine+ stays as it is, use Connect (or turn off Away) to "
                      "come back now.")
+
+    # Settings window #
+
+    def install_settings_size(self):
+        """Open this plugin's settings window bigger (see size_settings_window)."""
+
+        if self.size_hook is not None:
+            return
+
+        module = sys.modules.get("pynicotine.gtkgui.dialogs.pluginsettings")
+
+        if module is None and "pynicotine.gtkgui.application" in sys.modules:
+            # The window is running but Preferences hasn't been opened yet: load the settings
+            # window now, so it's the right size the first time
+            try:
+                import importlib
+                module = importlib.import_module("pynicotine.gtkgui.dialogs.pluginsettings")
+            except Exception:
+                module = None
+
+        dialog_class = getattr(module, "PluginSettings", None)
+        original = getattr(dialog_class, "update_settings", None)
+
+        if original is None:
+            return
+
+        plugin = self
+        state = {"active": True}
+
+        def update_settings(dialog, *args, **kwargs):
+            original(dialog, *args, **kwargs)
+
+            if state["active"]:
+                plugin.register_settings_size(dialog_class)
+                size_settings_window(dialog)
+
+        self.register_settings_size(dialog_class)
+        dialog_class.update_settings = update_settings
+        self.size_hook = (dialog_class, original, update_settings, state)
+
+    def register_settings_size(self, dialog_class):
+        if self.internal_name:
+            settings_window_sizes(dialog_class)[self.internal_name] = (self.SETTINGS_WIDTH, self.SETTINGS_HEIGHT)
+
+    def remove_settings_size(self):
+        if self.size_hook is None:
+            return
+
+        dialog_class, original, ours, state = self.size_hook
+        state["active"] = False         # if another plugin wrapped ours, it now just passes through
+        settings_window_sizes(dialog_class).pop(self.internal_name, None)
+
+        if dialog_class.__dict__.get("update_settings") is ours:
+            dialog_class.update_settings = original
+
+        self.size_hook = None
 
     # Times #
 
@@ -189,6 +288,7 @@ class Plugin(BasePlugin):
         self.core.users.set_away_mode(is_away)
 
     def check(self):
+        self.install_settings_size()        # the settings window only exists once it's needed
         now = datetime.datetime.now()
         in_hours = self.is_office_hours(now)
 
